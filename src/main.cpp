@@ -13,15 +13,25 @@
 
 const char    *WIFI_SSID     = "iQOO";
 const char    *WIFI_PASSWORD = "llllffff";
+// ⚠️ 脱敏：上面 SSID/密码为真实凭据，论文中只能写"连接校园/现场 WiFi"，绝不可出现。
 const char    *MQTT_BROKER   = "broker.emqx.io";
 const uint16_t MQTT_PORT     = 1883;
-const char    *MQTT_TOPIC    = "weather_station_data";   // 上行主题
+// ⚠️ 按传感器分主题发布（取代原先所有数据挤进 1 个主题）。主题刻意做得很短，方便课堂上学生快速订阅。
+//   MQTT_TOPIC_BASE 是统一前缀，默认 "weather/"（weather＝天气/气象，含义直观）。多班同用公共 broker 时可改成 "c1/""c2/" 等班级代号；
+//   想用裸主题（如直接 "temp_hum"）把下面改成 "" 即可。
+//   4 个子主题（全局 String 在 setup() 里拼好）：
+//     temp_hum   → "温度,湿度"
+//     press_alt  → "气压,海拔"
+//     air        → "CO2,TVOC,空气质量"
+//     rain       → "雨量ADC,雨量等级"
+const char    *MQTT_TOPIC_BASE = "weather/";
 
 // NTP 对时（顶栏日期时间用）。国内用阿里云的授时服务器，速度最快最稳。
 const char    *NTP_SERVER_1  = "ntp.aliyun.com";
 const char    *NTP_SERVER_2  = "cn.pool.ntp.org";
 const long     NTP_GMT_SHIFT = 8 * 3600;   // 东八区 UTC+8
 const int      NTP_DST_SHIFT = 0;          // 中国不实行夏令时
+
 
 #define DHT_PIN     25    // DHT11 温湿度（单总线）
 #define RAIN_AO_PIN 34    // 雨滴传感器模拟量（ADC1_CH6，0~4095）
@@ -31,7 +41,7 @@ const int      NTP_DST_SHIFT = 0;          // 中国不实行夏令时
 // ---- 当地地理参数（！！！换地方必须改，否则气压会被误判成'偏低'） ----
 // 原理：BME280 测到的是【本站气压】（你所在位置的实际大气压），
 //       海拔越高气压越低，近地面约每升高 8.3 米气压下降 1 hPa。
-//       天气预报里说的 1010 hPa 是【海平面气压】，两者不是一个东西。
+//       气象台发布的海平面气压基准（约 1013 hPa）是【海平面气压】，两者不是一个东西。
 //       本站气压 ≈ 海平面气压 − 海拔 ÷ 8.3
 //
 // LOCAL_ALTITUDE   ：当地海拔（米）。查法：① 用手机指南针/海拔 App 直接读
@@ -43,10 +53,10 @@ const int      NTP_DST_SHIFT = 0;          // 中国不实行夏令时
 //                     若想让海拔读数更贴近当天实况，可改为当天在天气 App
 //                     查到的真实海平面气压（通常 1000~1025 hPa）。
 //
-// 【本机设定地点】北京市海淀区 · 北京实验学校（阜成路甲3号）
-//   地处永定河冲积平原，海淀东部海拔约 45~55 m，取 50 m。
+// 【本机设定地点】北京市 a 学校（论文化名，不暴露真实校名）· 海拔约 50 m
+//   地处平原，海拔约 45~55 m，取 50 m。
 //   标准大气下 50 m 对应本站气压 ≈ 1007 hPa。
-#define LOCAL_ALTITUDE     50.0     // 北京市海淀区北京实验学校，海拔约 50 m
+#define LOCAL_ALTITUDE     50.0     // 北京市 a 学校，海拔约 50 m（论文化名）
 #define REF_SEA_PRESSURE 1013.25    // 国际标准大气压（ISA 海平面），教学通用基准
 
 #define READ_INTERVAL 5000   // 采样周期（毫秒）
@@ -86,18 +96,29 @@ float    histPress[HIST_LEN];
 float    histAlt[HIST_LEN];
 float    histRain[HIST_LEN];
 uint32_t histTime[HIST_LEN];
+uint32_t histEpoch[HIST_LEN];   // 各采样点的绝对时间戳（UTC 秒，由站端 NTP 授时），供 weather/history 下发
 uint16_t histCount = 0;
 uint8_t  histIdx   = 0;
 
 bool     wifi_connected = false;
 uint32_t last_read      = 0;
-uint32_t upCount        = 0;    // MQTT 成功上报条数
-char     mqtt_buf[256];   // 9 字段报文最长约 70 字节，留足余量
+uint32_t upCount        = 0;    // MQTT 成功上报条数（每个子主题 +1）
+
+// MQTT 分主题发布：统一前缀（MQTT_TOPIC_BASE）+ 子主题名
+String  topicTempHum;     // 温湿度
+String  topicPressAlt;    // 气压海拔
+String  topicAir;         // 空气（CO₂ + TVOC + 空气质量）
+String  topicRain;        // 雨量
+String  topicHistory;     // 历史时序（retained，曲线页初始化用）
+String  topicClock;       // 站端授时（retained，顶栏钟用）
+
 
 // ===================== 三、函数声明 =====================
 void   read_sensors();
 void   push_history();
 void   publish_data();
+void   publish_history();   // 历史时序 → weather/history（retained）
+void   publish_clock();     // 站端授时 → weather/clock（retained）
 void   reconnect_mqtt();
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
   #define WIFI_EVT_T arduino_event_id_t
@@ -106,8 +127,6 @@ void   reconnect_mqtt();
 #endif
 void   WiFiEvent(WIFI_EVT_T event);
 void   handleRoot();
-void   handleJson();
-void   handleChart();
 void   handleHistory();
 void   handleCSV();
 String rainLevelFromAdc(int adc);
@@ -174,11 +193,20 @@ void setup()
   configTime(NTP_GMT_SHIFT, NTP_DST_SHIFT, NTP_SERVER_1, NTP_SERVER_2);
 
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  // weather/history 历史 CSV 较长（约 120 行），必须放大发布缓冲，否则 PubSubClient 默认 256 字节会截断
+  mqtt.setBufferSize(8192);
+
+  // 拼出 6 个 MQTT 子主题（前缀统一从 MQTT_TOPIC_BASE 取，默认 "weather/"，方便学生订阅）
+  topicTempHum  = String(MQTT_TOPIC_BASE) + "temp_hum";
+  topicPressAlt = String(MQTT_TOPIC_BASE) + "press_alt";
+  topicAir      = String(MQTT_TOPIC_BASE) + "air";
+  topicRain     = String(MQTT_TOPIC_BASE) + "rain";
+  topicHistory  = String(MQTT_TOPIC_BASE) + "history";   // retained：曲线页初始化（含开机前历史）
+  topicClock    = String(MQTT_TOPIC_BASE) + "clock";      // retained：站端 NTP 授时，顶栏钟 / 曲线横轴
+  Serial.printf("MQTT 主题前缀：%s（子主题：temp_hum / press_alt / air / rain / history / clock）\n", MQTT_TOPIC_BASE);
 
   // 应用层：网页服务
   server.on("/",        handleRoot);
-  server.on("/json",    handleJson);
-  server.on("/chart",   handleChart);
   server.on("/history", handleHistory);
   server.on("/csv",     handleCSV);
   server.begin();
@@ -191,6 +219,7 @@ void loop()
   server.handleClient();
   reconnect_mqtt();
   if (mqtt.connected()) mqtt.loop();
+
 
   if (millis() - last_read >= READ_INTERVAL)
   {
@@ -250,18 +279,69 @@ void read_sensors()
                 rainAdc, rainDo, rainLevel.c_str(), airQualityLevel.c_str());
 }
 
-// ===================== 七、MQTT 上报 =====================
+
+// ===================== 七、MQTT 上报（按传感器分 4 个主题） =====================
 void publish_data()
 {
-  // 报文格式：温度,湿度,CO2,TVOC,气压,海拔,雨量ADC,雨量等级,空气质量
-  snprintf(mqtt_buf, sizeof(mqtt_buf), "%.2f,%.2f,%d,%d,%.1f,%.1f,%d,%s,%s",
-           temperature, humidity, co2, tvoc, pressure, altitude,
-           rainAdc, rainLevel.c_str(), airQualityLevel.c_str());
+  if (!(mqtt.connected() && wifi_connected)) return;
 
-  if (mqtt.connected() && wifi_connected)
+  char buf[64];
+
+  // ① 温湿度：温度,湿度
+  snprintf(buf, sizeof(buf), "%.2f,%.2f", temperature, humidity);
+  if (mqtt.publish(topicTempHum.c_str(), buf))  upCount++;
+
+  // ② 气压、海拔：气压,海拔
+  snprintf(buf, sizeof(buf), "%.1f,%.1f", pressure, altitude);
+  if (mqtt.publish(topicPressAlt.c_str(), buf)) upCount++;
+
+  // ③ 空气：CO₂,TVOC,空气质量（三者都来自 SGP30，放一起）
+  snprintf(buf, sizeof(buf), "%d,%d,%s", co2, tvoc, airQualityLevel.c_str());
+  if (mqtt.publish(topicAir.c_str(), buf))      upCount++;
+
+  // ④ 雨量：雨量ADC,雨量等级
+  snprintf(buf, sizeof(buf), "%d,%s", rainAdc, rainLevel.c_str());
+  if (mqtt.publish(topicRain.c_str(), buf))     upCount++;
+
+  // ⑤ 站端授时：epoch秒,日期,时间,星期（retained，顶栏钟 / 曲线横轴用）
+  publish_clock();
+
+  // ⑥ 历史时序：每 15 秒下发一次 retained 快照（含开机前 10 分钟数据）
+  static uint32_t lastHistPub = 0;
+  if (millis() - lastHistPub >= 15000) { publish_history(); lastHistPub = millis(); }
+}
+
+// ⑦ 站端授时主题（weather/clock）：retained，浏览器订阅后立即拿到站端 NTP 北京时间
+void publish_clock()
+{
+  if (!(mqtt.connected() && wifi_connected)) return;
+  struct tm ti;
+  if (!getLocalTime(&ti, 0)) return;
+  static const char *WK[7] = {"星期日","星期一","星期二","星期三","星期四","星期五","星期六"};
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%lu,%04d-%02d-%02d,%02d:%02d:%02d,%s",
+           (unsigned long)time(NULL),
+           ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday,
+           ti.tm_hour, ti.tm_min, ti.tm_sec, WK[ti.tm_wday]);
+  mqtt.publish(topicClock.c_str(), buf, true);  // retained
+}
+
+// ⑧ 历史时序主题（weather/history）：retained，CSV 格式，曲线页初始化（含开机前数据）
+// 首行为表头：ep,temp,hum,co2,tvoc,press,alt,rain；其后每行 = 绝对时间戳(UTC秒),各变量
+void publish_history()
+{
+  if (!(mqtt.connected() && wifi_connected)) return;
+  String s = "ep,temp,hum,co2,tvoc,press,alt,rain\n";
+  for (uint16_t i = 0; i < histCount; i++)
   {
-    if (mqtt.publish(MQTT_TOPIC, mqtt_buf)) upCount++;
+    uint8_t k = (uint8_t)((histCount < HIST_LEN) ? i : (histIdx + i) % HIST_LEN);
+    char row[96];
+    snprintf(row, sizeof(row), "%lu,%.1f,%.1f,%d,%d,%.1f,%.1f,%.0f\n",
+             (unsigned long)histEpoch[k], histTemp[k], histHum[k],
+             (int)histCO2[k], (int)histTVOC[k], histPress[k], histAlt[k], histRain[k]);
+    s += row;
   }
+  mqtt.publish(topicHistory.c_str(), (const uint8_t*)s.c_str(), s.length(), true);  // retained
 }
 
 // ===================== 八、历史缓存 =====================
@@ -275,16 +355,13 @@ void push_history()
   histAlt[histIdx]   = altitude;
   histRain[histIdx]  = (float)rainAdc;
   histTime[histIdx]  = millis() / 1000;
+  histEpoch[histIdx] = (uint32_t)time(NULL);   // 绝对时间戳（NTP 授时），供 weather/history 下发
   histIdx = (histIdx + 1) % HIST_LEN;
   if (histCount < HIST_LEN) histCount++;
 }
 
 // ===================== 九、网页看板主页 =====================
-// 面向课堂广播场景设计（极域电子教室屏幕广播）：
-//   - 一屏自包含：学生端被锁定，无法点击或滚动，不交互也要看懂全部信息
-//   - 每张卡片标注参考范围，学生无需预先知道"638ppm 是否正常"
 //   - 顶部建议句与表情随实测数据动态变化
-//   - 点击卡片进入该变量的独立曲线页（由教师在教师机上操作）
 // 布局：动态建议条 → 4 张主卡 → 3 张次卡 → 页脚
 // ==============================================================
 void handleRoot()
@@ -295,19 +372,19 @@ void handleRoot()
   float pressHi  = pressMid + 20.0;
 
   String html = "";
-  html.reserve(11000);
+  html.reserve(13000);
 
   html += "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'>";
   html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
-  html += "<title>智能气象监测站</title>";
+  html += "<title>校园气象监测站</title>";
   html += "<link rel='icon' href='data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>&#127780;</text></svg>'>";
   html += "<style>";
   html += "*{margin:0;padding:0;box-sizing:border-box;font-family:'Microsoft YaHei',sans-serif;}";
-  html += "html,body{height:100%;overflow:hidden;}";
+  html += "html,body{height:100%;}";
   // 竖向撑满整屏：body 高度锁死 100vh，用 grid 五行(页头/建议/主卡/次卡/页脚)分配空间。
-  // 主卡行 1.35fr、次卡行 1fr —— 主卡略高，视觉重心在上，符合"重点数据大字"的投影需求。
+  // 行高用 minmax(min-content,1fr)：大屏上仍均分撑满；窗口偏矮时行不会被压塌裁字，改为出现滚动条。
   html += "body{background:#eef4fb;color:#2c3440;padding:12px 14px;height:100vh;display:grid;";
-  html += "grid-template-rows:auto auto 1fr 1fr auto;gap:12px;}";
+  html += "grid-template-rows:auto auto minmax(min-content,1fr) minmax(min-content,1fr) auto;gap:12px;overflow:auto;}";
   html += ".hdrOuter{position:relative;}";
   html += ".adv{margin:0;}";
   html += ".main{margin:0;}";
@@ -337,43 +414,51 @@ void handleRoot()
   html += ".adv-o{background:linear-gradient(120deg,#ffb74d,#f57c00);}";
   html += ".adv-r{background:linear-gradient(120deg,#ff8a80,#e53935);}";
 
+
   // ---------- 主卡：温度、湿度、CO₂、雨量 ----------
-  // 结构：顶部 标题+图标 / 中间 数值组(整体垂直居中) / 底部 参考区间。
-  // 数值组用 flex:1 + justify-content:center 居中，避免卡片变高后数值被推到底部、中间空一大片。
   html += ".main{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;min-height:0;height:100%;}";
-  html += ".big{border-radius:18px;padding:16px 20px;color:#fff;cursor:pointer;box-shadow:0 4px 16px rgba(45,138,255,.10);display:flex;flex-direction:column;overflow:hidden;}";
-  html += ".big .hd{display:flex;align-items:center;justify-content:space-between;flex:0 0 auto;}";
-  html += ".big .nm{font-size:38px;font-weight:bold;opacity:.97;}";
-  html += ".big .em{font-size:52px;}";
-  html += ".big .mid{flex:1 1 auto;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;min-height:0;padding:6px 0;}";
-  html += ".big .vv{font-size:100px;font-weight:bold;line-height:1;letter-spacing:-4px;}";
-  html += ".big .uu{font-size:30px;font-weight:normal;opacity:.85;margin-left:5px;}";
-  html += ".big .tg{display:inline-block;align-self:flex-start;margin-top:14px;background:rgba(255,255,255,.3);padding:6px 26px;border-radius:26px;font-size:28px;font-weight:bold;}";
-  html += ".big .rng{font-size:24px;opacity:.95;margin-top:11px;flex:0 0 auto;}";
+  // 标签小字顶部 → 数值独占一行（与单位同字号、卡片内居中）→ 状态胶囊+合适区间 → 底部分级明细
+  html += ".big{border-radius:18px;padding:16px 24px 13px;color:#fff;cursor:pointer;box-shadow:0 4px 16px rgba(45,138,255,.10);display:flex;flex-direction:column;justify-content:space-between;overflow:hidden;}";
+  html += ".big .hd{display:flex;align-items:center;flex:0 0 auto;}";
+  html += ".big .nm{font-size:56px;font-weight:bold;opacity:.95;letter-spacing:3px;line-height:1;}";
+  html += ".big .em{font-size:52px;margin-left:auto;line-height:1;}";
+  html += ".big .vv{font-size:104px;font-weight:bold;line-height:1;letter-spacing:-3px;flex:0 0 auto;text-align:center;}";
+  html += ".big .uu{font-size:104px;font-weight:normal;opacity:.9;margin-left:4px;letter-spacing:-2px;}";
+  html += ".big .row3{display:flex;align-items:center;gap:14px;flex-wrap:wrap;flex:0 0 auto;}";
+  html += ".big .tg{display:inline-block;background:rgba(255,255,255,.28);padding:4px 24px;border-radius:26px;font-size:27px;font-weight:bold;}";
+  html += ".big .rng{font-size:25px;opacity:.97;font-weight:bold;}";
+  html += ".big .foot{padding-top:9px;border-top:1px solid rgba(255,255,255,.35);font-size:20px;opacity:.92;flex:0 0 auto;}";
+  html += ".big .foot .ao{margin-bottom:4px;opacity:.95;}.big .foot .ao2{margin-bottom:8px;opacity:.85;}";
+  html += ".big .chips{display:flex;gap:8px;flex-wrap:wrap;}";
+  html += ".big .chips .ck{background:rgba(255,255,255,.22);border-radius:10px;padding:4px 12px;font-size:17px;white-space:nowrap;}";
+  html += ".rng-s{font-size:18px;line-height:1.5;}";
   html += ".bg-green{background:linear-gradient(135deg,#38d17a,#00a849);}";
   html += ".bg-blue{background:linear-gradient(135deg,#5aa9ff,#1a75e0);}";
   html += ".bg-orange{background:linear-gradient(135deg,#ffb74d,#f57c00);}";
   html += ".bg-red{background:linear-gradient(135deg,#ff8a80,#e53935);}";
   html += ".bg-gray{background:linear-gradient(135deg,#b0bec5,#78909c);}";
 
-  // ---------- 次卡：TVOC、气压、海拔（白底 + 顶部色条） ----------
-  // 与主卡同构：标题在顶，数值组居中，标签+参考范围贴底。
+  // ---------- 次卡：TVOC、气压、海拔（淡色底 + 顶部色条，配色与 TFT 屏一致） ----------
   html += ".minor{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;min-height:0;height:100%;}";
-  html += ".sm{background:#fff;border-radius:17px;padding:14px 20px;cursor:pointer;display:flex;flex-direction:column;overflow:hidden;";
+  html += ".sm{border-radius:17px;padding:14px 24px 11px;cursor:pointer;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden;";
   html += "border-top:5px solid #c8d4e4;box-shadow:0 3px 14px rgba(45,138,255,.08);";
   html += "transition:transform .12s,box-shadow .12s;}";
+  html += "#cTVOC{background:#fff7ed;border-top-color:#FF9800;}#cPress{background:#f1f5f9;border-top-color:#90a4ae;}#cAlt{background:#f5f3ff;border-top-color:#8b5cf6;}";
   html += ".sm:hover{transform:translateY(-2px);box-shadow:0 6px 20px rgba(45,138,255,.16);}";
-  html += ".sm .hd{display:flex;align-items:center;justify-content:space-between;flex:0 0 auto;}";
-  html += ".sm .nm{font-size:38px;font-weight:bold;color:#4a5563;letter-spacing:.5px;}";
-  html += ".sm .ic{font-size:52px;line-height:1;}";
-  html += ".sm .mid{flex:1 1 auto;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;min-height:0;padding:10px 0 0;}";
-  html += ".sm .vv{font-size:84px;font-weight:bold;color:#2c3440;line-height:1;}";
-  html += ".sm .uu{font-size:26px;font-weight:normal;color:#8a94a6;margin-left:6px;}";
-  html += ".sm .rw{margin-top:14px;display:flex;align-items:center;gap:11px;flex-wrap:wrap;flex:0 0 auto;}";
+  html += ".sm .hd{display:flex;align-items:center;flex:0 0 auto;}";
+  html += ".sm .nm{font-size:48px;font-weight:bold;color:#3d4a5c;letter-spacing:2px;line-height:1;}";
+  html += ".sm .ic{font-size:48px;line-height:1;margin-left:auto;}";
+  html += ".sm .vv{font-size:88px;font-weight:bold;color:#2c3440;line-height:1;letter-spacing:-2px;flex:0 0 auto;text-align:center;}";
+  html += ".sm .uu{font-size:88px;font-weight:normal;color:#5a6675;margin-left:4px;letter-spacing:-1px;}";
+  html += ".sm .row3{display:flex;align-items:center;gap:12px;flex-wrap:wrap;flex:0 0 auto;}";
+  html += ".tg2{display:inline-block;padding:4px 22px;border-radius:24px;font-size:25px;font-weight:bold;color:#fff;}";
+  html += ".tg-g2{background:#00C853;}.tg-n2{background:#90a4ae;}";
+  html += ".sm .rng{font-size:22px;color:#4a5568;font-weight:bold;}";
+  html += ".sm .rng b{color:#1a9e54;}";
+  html += ".sm .foot{padding-top:8px;border-top:1px solid rgba(120,140,165,.25);font-size:19px;color:#7a8698;flex:0 0 auto;}";
   html += ".tg{font-size:26px;font-weight:bold;color:#fff;padding:6px 24px;border-radius:24px;}";
   html += ".tg-g{background:#00C853;}.tg-b{background:#2196F3;}.tg-o{background:#FF9800;}";
   html += ".tg-r{background:#F44336;}.tg-n{background:#90a4ae;}";
-  html += ".sm .rng{font-size:23px;color:#6b7688;background:#f2f6fb;padding:6px 18px;border-radius:24px;}";
   html += ".sl-green{border-top-color:#00C853;}.sl-blue{border-top-color:#2196F3;}";
   html += ".sl-orange{border-top-color:#FF9800;}.sl-red{border-top-color:#F44336;}.sl-gray{border-top-color:#c8d4e4;}";
 
@@ -393,11 +478,11 @@ void handleRoot()
   // ---------- 数值刷新反馈 ----------
   html += "@keyframes pop{0%{transform:scale(1)}45%{transform:scale(1.04)}100%{transform:scale(1)}}";
   html += ".pulse{animation:pop .5s ease;}";
-  html += "@media(min-width:1800px){.adv .tx{font-size:46px;} .adv .em{font-size:68px;} .adv .seg{font-size:22px;} .big .vv{font-size:104px;} .sm .vv{font-size:86px;} .big .uu{font-size:30px;} .sm .uu{font-size:28px;} .big .nm{font-size:34px;} .sm .nm{font-size:34px;} .big .em{font-size:52px;} .sm .ic{font-size:52px;} .big .rng{font-size:24px;} .sm .rng{font-size:22px;} .big .tg{font-size:28px;} .tg{font-size:26px;}}";
-  html += "@media(max-width:1700px){.big .vv{font-size:68px;} .sm .vv{font-size:58px;} .big .uu{font-size:22px;} .sm .uu{font-size:20px;} .big .nm{font-size:32px;} .sm .nm{font-size:32px;} .big .em{font-size:42px;} .sm .ic{font-size:42px;} .big .rng{font-size:18px;} .sm .rng{font-size:17px;} .big .tg{font-size:21px;padding:4px 18px;margin-top:8px;} .tg{font-size:20px;padding:4px 16px;} .big .mid,.sm .mid{padding:0;} .big .rng{margin-top:6px;} .sm .rw{margin-top:8px;}}";
+  html += "@media(min-width:1800px){.adv .tx{font-size:46px;} .adv .em{font-size:68px;} .adv .seg{font-size:22px;} .big .vv{font-size:112px;} .sm .vv{font-size:94px;} .big .uu{font-size:112px;} .sm .uu{font-size:94px;} .big .nm{font-size:60px;} .sm .nm{font-size:52px;} .big .em{font-size:56px;} .sm .ic{font-size:52px;} .big .rng{font-size:27px;} .sm .rng{font-size:24px;} .big .foot{font-size:22px;} .sm .foot{font-size:21px;} .big .tg{font-size:28px;} .tg{font-size:26px;}}";
+  html += "@media(max-width:1700px){.big .vv{font-size:72px;} .sm .vv{font-size:62px;} .big .uu{font-size:72px;} .sm .uu{font-size:62px;} .big .nm{font-size:36px;} .sm .nm{font-size:32px;} .big .em{font-size:40px;} .sm .ic{font-size:38px;} .big .rng{font-size:19px;} .sm .rng{font-size:18px;} .rng-s{font-size:15px;} .big .foot{font-size:16px;} .sm .foot{font-size:16px;} .big .tg{font-size:20px;padding:4px 16px;} .tg{font-size:18px;padding:4px 15px;} .big .row3{margin-top:12px;} .sm .row3{margin-top:10px;}}";
+  // ---------- 矮窗口（如笔记本未全屏）：整体缩小卡片字号，底部明细仍完整可见；建议条高度不变 ----------
+  html += "@media(max-height:920px){.big .vv{font-size:76px;} .big .uu{font-size:76px;} .big .nm{font-size:40px;} .big .em{font-size:40px;} .big{padding:12px 20px 10px;} .big .tg{font-size:21px;padding:4px 18px;} .tg{font-size:21px;padding:4px 16px;} .big .rng{font-size:20px;} .rng-s{font-size:16px;} .big .foot{font-size:17px;padding-top:7px;} .big .foot .ao2{margin-bottom:6px;} .sm .vv{font-size:64px;} .sm .uu{font-size:64px;} .sm .nm{font-size:36px;} .sm .ic{font-size:36px;} .sm{padding:11px 20px 9px;} .sm .rng{font-size:18px;} .sm .foot{font-size:16px;padding-top:6px;} .clk .dt{font-size:20px;} .clk .tm{font-size:25px;} .clk .wk{font-size:20px;} .hdr h1{font-size:28px;} .hdr .lg{font-size:34px;}}";
   // ---------- 平板 / 手机竖屏（≤1000px）----------
-  // 关键：解除 100vh 锁定，改回自适应高度 + 可滚动；
-  //      顶栏时间条由"绝对居中悬浮"改回静态流，避免盖住标题；卡片转两列。
   html += "@media(max-width:1000px){";
   html += "body{height:auto;min-height:100vh;overflow:auto;display:block;}";
   html += ".hdrOuter{position:static;}";
@@ -409,12 +494,13 @@ void handleRoot()
   html += ".big,.sm{min-height:170px;}";
   html += ".adv{margin-top:12px;min-height:0;padding:12px 18px;}";
   html += ".adv .em{font-size:40px;} .adv .tx{font-size:24px;} .adv .seg{font-size:16px;}";
-  html += ".big .vv{font-size:56px;} .sm .vv{font-size:46px;}";
-  html += ".big .uu{font-size:20px;} .sm .uu{font-size:18px;}";
-  html += ".big .nm{font-size:20px;} .sm .nm{font-size:20px;}";
-  html += ".big .em{font-size:30px;} .sm .ic{font-size:30px;}";
-  html += ".big .rng{font-size:14px;} .sm .rng{font-size:13px;}";
-  html += ".big .tg{font-size:16px;padding:3px 13px;margin-top:8px;} .tg{font-size:15px;padding:3px 12px;}";
+  html += ".big .vv{font-size:60px;} .sm .vv{font-size:52px;}";
+  html += ".big .uu{font-size:60px;} .sm .uu{font-size:52px;}";
+  html += ".big .nm{font-size:22px;} .sm .nm{font-size:20px;}";
+  html += ".big .em{font-size:32px;} .sm .ic{font-size:32px;}";
+  html += ".big .rng{font-size:15px;} .sm .rng{font-size:14px;} .rng-s{font-size:13px;}";
+  html += ".big .tg{font-size:16px;padding:3px 13px;} .tg{font-size:15px;padding:3px 12px;}";
+  html += ".big .foot{font-size:14px;} .sm .foot{font-size:14px;}";
   html += ".ft{margin-top:12px;font-size:14px;}";
   html += "}";
 
@@ -427,19 +513,38 @@ void handleRoot()
   html += ".clk{gap:9px;margin-top:6px;} .clk .dt{font-size:15px;} .clk .tm{font-size:19px;} .clk .wk{font-size:15px;}";
   html += ".adv{flex-direction:column;gap:8px;padding:14px 16px;}";
   html += ".adv .em{font-size:36px;} .adv .tx{font-size:20px;} .adv .seg{font-size:14px;}";
-  html += ".big .vv{font-size:58px;} .sm .vv{font-size:50px;}";
-  html += ".big .nm{font-size:18px;} .sm .nm{font-size:18px;}";
-  html += ".big .rng{font-size:13px;} .sm .rng{font-size:12.5px;} .sm .rw{gap:7px;}";
+  html += ".big .vv{font-size:56px;} .sm .vv{font-size:48px;}";
+  html += ".big .uu{font-size:56px;} .sm .uu{font-size:48px;}";
+  html += ".big .nm{font-size:20px;} .sm .nm{font-size:18px;}";
+  html += ".big .rng{font-size:13px;} .sm .rng{font-size:12.5px;} .big .foot,.sm .foot{font-size:12px;}";
   html += ".ft{font-size:12.5px;padding:10px 14px;gap:8px;}";
   html += ".ft .lf{gap:10px;} .ft .hint{display:none;}";
   html += "}";
+
+  // ---------- 曲线弹窗（替代原 /chart 跳转，纯 MQTT：历史来自 weather/history，实时来自直播流） ----------
+  html += "#modal{position:fixed;inset:0;z-index:50;display:none;}";
+  html += "#modal.show{display:block;}";
+  html += ".m-mask{position:absolute;inset:0;background:rgba(20,32,46,.55);backdrop-filter:blur(2px);}";
+  html += ".m-box{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(960px,94vw);max-height:92vh;overflow:auto;background:#fff;border-radius:22px;padding:18px 20px 16px;box-shadow:0 18px 60px rgba(0,0,0,.3);}";
+  html += ".m-top{display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap;}";
+  html += ".m-title{font-size:24px;font-weight:bold;color:#2d8aff;}";
+  html += ".m-csv{padding:8px 16px;border-radius:12px;background:#00C853;color:#fff;text-decoration:none;font-size:14px;font-weight:bold;}";
+  html += ".m-close{margin-left:auto;width:38px;height:38px;border-radius:50%;background:#eef2f8;color:#5b6573;font-size:20px;line-height:38px;text-align:center;cursor:pointer;}";
+  html += ".m-canvas{position:relative;width:100%;height:58vh;min-height:300px;}";
+  html += ".m-canvas canvas{width:100%;height:100%;display:block;cursor:crosshair;}";
+  html += ".m-cur{margin-top:12px;text-align:center;font-size:17px;color:#555;}";
+  html += ".m-cur b{font-size:32px;vertical-align:middle;margin:0 6px;color:var(--mc,#2d8aff);}";
+  html += ".m-stat{margin-top:8px;text-align:center;font-size:15px;color:#6b7688;}";
+  html += ".m-stat b{color:#2c3440;font-size:19px;margin:0 3px;}";
+  html += ".m-tip{margin-top:10px;text-align:center;font-size:12.5px;color:#8a94a6;}";
+
   html += "</style></head><body>";
 
   // ---------- 页头（时间条绝对居中，标题在左、状态在右） ----------
   html += "<div class='hdrOuter'><div class='hdr'>";
   html += "<div class='lg'>🌤️</div>";
-  html += "<div><h1>智能气象监测站</h1></div>";
-  html += "<div class='rt'>已运行 <b id='fUp'>--</b>　已上报 <b id='nUp'>0</b> 条</div>";
+  html += "<div><h1>校园气象监测站</h1></div>";
+  html += "<div class='rt'>已连接 <b id='fUp'>--</b>　已接收 <b id='nUp'>0</b> 条</div>";
   html += "</div>";
   html += "<div class='clk'><span class='dt' id='cDate'>----/--/--</span>";
   html += "<span class='tm' id='cTime'>--:--:--</span>";
@@ -451,71 +556,147 @@ void handleRoot()
   html += "<div><div class='tx' id='aTx'>正在获取数据…</div>";
   html += "<div class='seg' id='aSeg'>--</div></div></div>";
 
-  // ---------- 主卡 ----------
+
+  // ---------- 主卡（标签置顶小字 → 数值独占一行居中 → 状态胶囊＋合适区间 → 底部分级明细） ----------
   html += "<div class='main'>";
   html += "<div class='big bg-gray' id='cTemp' onclick='go(\"temp\")'>";
   html += "<div class='hd'><span class='nm'>温度</span><span class='em' id='eTemp'>🌡</span></div>";
-  html += "<div class='mid'><div class='vv'><span id='vTemp'>--</span><span class='uu'>℃</span></div>";
-  html += "<div class='tg' id='tTemp'>--</div></div>";
-  html += "<div class='rng'>舒适区间 18~26 ℃</div></div>";
+  html += "<div class='vv'><span id='vTemp'>--</span><span class='uu'>℃</span></div>";
+  html += "<div class='row3'><span class='tg' id='tTemp'>--</span>";
+  html += "<span class='rng'><b>✓ 舒适区间 18–26℃</b></span></div>";
+  html += "<div class='foot'>偏冷 &lt;18　偏热 &gt;26</div></div>";
 
   html += "<div class='big bg-gray' id='cHum' onclick='go(\"hum\")'>";
   html += "<div class='hd'><span class='nm'>湿度</span><span class='em' id='eHum'>💧</span></div>";
-  html += "<div class='mid'><div class='vv'><span id='vHum'>--</span><span class='uu'>%RH</span></div>";
-  html += "<div class='tg' id='tHum'>--</div></div>";
-  html += "<div class='rng'>舒适区间 40~65 %RH</div></div>";
+  html += "<div class='vv'><span id='vHum'>--</span><span class='uu'>%</span></div>";
+  html += "<div class='row3'><span class='tg' id='tHum'>--</span>";
+  html += "<span class='rng'><b>✓ 舒适区间 40–65%</b></span></div>";
+  html += "<div class='foot'>干燥 &lt;40　潮湿 &gt;65</div></div>";
 
   html += "<div class='big bg-gray' id='cCO2' onclick='go(\"co2\")'>";
-  html += "<div class='hd'><span class='nm'>CO₂ 浓度</span><span class='em' id='eCO2'>💨</span></div>";
-  html += "<div class='mid'><div class='vv'><span id='vCO2'>--</span><span class='uu'>ppm</span></div>";
-  html += "<div class='tg' id='tCO2'>--</div></div>";
-  html += "<div class='rng'>正常参考 400~1000 ppm（来自人的呼吸）</div></div>";
+  html += "<div class='hd'><span class='nm'>CO₂</span><span class='em' id='eCO2'>💨</span></div>";
+  html += "<div class='vv'><span id='vCO2'>--</span><span class='uu'>ppm</span></div>";
+  html += "<div class='row3'><span class='tg' id='tCO2'>--</span>";
+  html += "<span class='rng rng-s'><b>✓ 健康区间 ≤1000ppm（优·良）</b></span></div>";
+  html += "<div class='foot'>偏高 1000–1500　过高 &gt;1500</div></div>";
 
   html += "<div class='big bg-gray' id='cRain' onclick='go(\"rain\")'>";
   html += "<div class='hd'><span class='nm'>雨量</span><span class='em' id='eRain'>☀️</span></div>";
-  html += "<div class='mid'><div class='vv'><span id='vRain'>--</span></div>";
-  html += "<div class='tg' id='tRain'>--</div></div>";
-  html += "<div class='rng' id='rRain'>AO 读数越小代表雨越大</div></div>";
+  html += "<div class='vv'><span id='vRain'>--</span></div>";
+  html += "<div class='foot'>";
+  html += "<div class='ao'>AO 当前读数 <span id='vRainAdc'>--</span></div>";
+  html += "<div class='ao2'>数值越小雨越大，<30 视为断线</div>";
+  html += "</div></div></div>";
   html += "</div>";
 
-  // ---------- 次卡 ----------
+  // ---------- 次卡（标签置顶小字 → 数值独占一行居中 → 状态胶囊＋合适区间 → 底部分级明细） ----------
   html += "<div class='minor'>";
   html += "<div class='sm sl-gray' id='cTVOC' onclick='go(\"tvoc\")'>";
   html += "<div class='hd'><span class='nm'>TVOC</span><span class='ic'>🧪</span></div>";
-  html += "<div class='mid'><div class='vv'><span id='vTVOC'>--</span><span class='uu'>ppb</span></div></div>";
-  html += "<div class='rw'><span class='tg tg-n' id='tTVOC'>--</span>";
-  html += "<span class='rng'>正常参考 0~100 ppb（装修挥发物）</span></div></div>";
+  html += "<div class='vv'><span id='vTVOC'>--</span><span class='uu'>ppb</span></div>";
+  html += "<div class='row3'><span class='tg tg-n' id='tTVOC'>--</span>";
+  html += "<span class='rng'><b>✓ 健康区间 ≤100ppb（清新·正常）</b></span></div>";
+  html += "<div class='foot'>偏高 100–200　过高 &gt;200</div></div>";
 
   html += "<div class='sm sl-gray' id='cPress' onclick='go(\"press\")'>";
   html += "<div class='hd'><span class='nm'>气压</span><span class='ic'>🌪️</span></div>";
-  html += "<div class='mid'><div class='vv'><span id='vPress'>--</span><span class='uu'>hPa</span></div></div>";
-  html += "<div class='rw'><span class='tg tg-n' id='tPress'>--</span>";
-  html += "<span class='rng'>本站常压 " + String(pressLo, 0) + "~" + String(pressHi, 0)
-       + " hPa（当前海拔 " + String(LOCAL_ALTITUDE, 0) + " m 折算）</span></div></div>";
+  html += "<div class='vv'><span id='vPress'>--</span><span class='uu'>hPa</span></div>";
+  html += "<div class='row3'><span class='tg tg-n' id='tPress'>--</span>";
+  html += "<span class='rng'><b>✓ 正常 " + String(pressLo, 0) + "–" + String(pressHi, 0) + " hPa</b></span></div>";
+  html += "<div class='foot'>&lt; 偏低　&gt; 偏高（海拔 " + String(LOCAL_ALTITUDE, 0) + " m 折算）</div></div>";
 
   html += "<div class='sm sl-gray' id='cAlt' onclick='go(\"alt\")'>";
   html += "<div class='hd'><span class='nm'>海拔</span><span class='ic'>⛰️</span></div>";
-  html += "<div class='mid'><div class='vv'><span id='vAlt'>--</span><span class='uu'>m</span></div></div>";
-  html += "<div class='rw'><span class='tg tg-n' id='tAlt'>--</span>";
-  html += "<span class='rng' id='rAlt'>由本站气压按标准大气换算，会随天气波动</span></div></div>";
+  html += "<div class='vv'><span id='vAlt'>--</span><span class='uu'>m</span></div>";
+  html += "<div class='row3'><span class='tg tg-n' id='tAlt'>--</span>";
+  html += "<span class='rng'><b>✓ 由本站气压标准换算</b></span></div>";
+  html += "<div class='foot' id='rAlt'>换算值随本站气压与天气波动</div></div>";
   html += "</div>";
 
   // ---------- 页脚：IP / 域名 / 连接状态（实时） ----------
   html += "<div class='ft'><div class='lf'>";
   html += "<span>IP：<b>" + WiFi.localIP().toString() + "</b></span>";
-  html += "<span>域名：<b>esp32weather.local</b></span>";
+  html += "<span>域名：<b>esp32station.local</b></span>";
   html += "<span class='sp'>|</span>";
-  html += "<span><i class='dot d-off' id='dW'></i>WiFi：<b id='sW'>检测中</b></span>";
+  html += "<span><i class='dot d-off' id='dW'></i>数据：<b id='sW'>检测中</b></span>";
   html += "<span class='sp'>|</span>";
   html += "<span><i class='dot d-off' id='dM'></i>MQTT：<b id='sM'>检测中</b></span>";
   html += "<span class='hint'>点击卡片查看该变量的变化曲线</span>";
   html += "</div><div><a href='/csv'>导出 CSV</a></div></div>";
+
+  // ---------- 曲线弹窗（纯 MQTT：历史来自 weather/history，实时来自直播流；不再依赖同网访问 /chart） ----------
+  html += "<div id='modal'><div class='m-mask' onclick='closeChart()'></div><div class='m-box'>";
+  html += "<div class='m-top'><span class='m-title' id='mTitle'>实时曲线</span>";
+  html += "<a class='m-csv' href='#' onclick='exportChartCSV();return false;'>导出 CSV</a>";
+  html += "<span class='m-close' onclick='closeChart()'>✕</span></div>";
+  html += "<div class='m-canvas'><canvas id='mCv'></canvas></div>";
+  html += "<div class='m-cur'>当前 <b id='mCur'>--</b><span id='mUnit'></span></div>";
+  html += "<div class='m-stat'>最近 <b id='mN'>0</b> 个点　最低 <b id='mMin'>--</b>　最高 <b id='mMax'>--</b>　平均 <b id='mAvg'>--</b></div>";
+  html += "<div class='m-tip'>曲线数字为实测值；鼠标移到曲线上可看任意点数值与时间；历史来自气象站发布的 weather/history（含开机前数据），实时值来自 MQTT 直播流</div>";
+  html += "</div></div>";
+
   // ---------- 脚本 ----------
+  html += "<script src='https://unpkg.com/mqtt/dist/mqtt.min.js'></script>";
   html += "<script>";
   html += "function S(id,v){const e=document.getElementById(id);if(e)e.innerText=v;}";
+  html += "function SH(id,v){const e=document.getElementById(id);if(e)e.innerHTML=v;}";
   html += "function C(id,c){const e=document.getElementById(id);if(e)e.className=c;}";
   html += "function pulse(id){const e=document.getElementById(id);if(!e)return;e.classList.add('pulse');setTimeout(function(){e.classList.remove('pulse');},520);}";
   html += "let P={};";
+
+  // ===== 纯 MQTT 网页：浏览器经 MQTT over WebSocket 订阅 检测端 发布的主题（与显示端同一总线） =====
+  html += "const BROKER='wss://broker.emqx.io:8084/mqtt';";
+  html += "const LOCAL_ALT=" + String(LOCAL_ALTITUDE, 0) + ";";   // 海拔基准，弹窗纵轴用
+  html += "let D={sen:{dht:0,bme:0,sgp:0},temp:undefined,hum:undefined,co2:undefined,tvoc:undefined,press:undefined,alt:undefined,rainAdc:undefined,rain:'--',air:'优'};";
+  html += "let cli=null,brokerOn=false,lastMsg=0,msgCnt=0,pageStart=Date.now();";
+  html += "let HIST=null;";                          // 解析后的 weather/history
+  html += "let clockEp=0,clockRecv=0;";              // 站端 epoch 秒 + 本地收到时刻（用于平滑秒针）
+  html += "let chartSel=null,chartData=[],chartDec=1;";  // 弹窗曲线状态
+  html += "function num(x){const v=parseFloat(x);return isNaN(v)?undefined:v;}";
+  html += "function onMsg(topic,pl){const p=(pl&&pl.toString)?pl.toString():String(pl);const a=p.split(',');lastMsg=Date.now();msgCnt++;S('nUp',msgCnt);";
+  // 历史主题（retained）：解析后若弹窗开着则立即重绘
+  html += " if(topic.endsWith('/history')||topic==='weather/history'){parseHist(p);if(chartSel)chartSeed();return;}";
+  // 授时主题（retained）：站端 NTP 北京时间，覆盖浏览器本地钟
+  html += " if(topic.endsWith('/clock')||topic==='weather/clock'){clockEp=+a[0]||0;clockRecv=Date.now();setClock(a[1],a[2],a[3]);return;}";
+  html += " let lv=[];";
+  html += " if(topic.endsWith('temp_hum')){D.temp=num(a[0]);D.hum=num(a[1]);D.sen.dht=(D.temp!==undefined&&D.hum!==undefined)?1:0;lv=[['temp',D.temp],['hum',D.hum]];}";
+  html += " else if(topic.endsWith('press_alt')){D.press=num(a[0]);D.alt=num(a[1]);D.sen.bme=(D.press!==undefined&&D.alt!==undefined)?1:0;lv=[['press',D.press],['alt',D.alt]];}";
+  html += " else if(topic.endsWith('air')){D.co2=num(a[0]);D.tvoc=num(a[1]);D.air=a[2]||'优';D.sen.sgp=(D.co2!==undefined)?1:0;lv=[['co2',D.co2],['tvoc',D.tvoc]];}";
+  html += " else if(topic.endsWith('rain')){D.rainAdc=num(a[0]);D.rain=a[1]||'--';lv=[['rain',D.rainAdc]];}";
+  html += " else{render();return;}";
+  // 若弹窗正显示本主题里的某个变量，把实时点追加进曲线
+  html += " if(chartSel){for(let i=0;i<lv.length;i++){if(lv[i][0]===chartSel&&lv[i][1]!==undefined)chartPush(clockEp,lv[i][1]);}}";
+  html += " render();}";
+  // 顶栏钟：优先用站端 NTP（weather/clock），未收到前用浏览器本地钟兜底
+  html += "function setClock(dt,tm,wk){S('cDate',dt);S('cTime',tm);S('cWeek',wk);}";
+  html += "function clockNow(){const n=new Date();const W=['日','一','二','三','四','五','六'];const p=function(x){return String(x).padStart(2,'0');};";
+  html += " S('cDate',n.getFullYear()+'-'+p(n.getMonth()+1)+'-'+p(n.getDate()));";
+  html += " S('cTime',p(n.getHours())+':'+p(n.getMinutes())+':'+p(n.getSeconds()));";
+  html += " S('cWeek','星期'+W[n.getDay()]);}";
+  // 每秒走字：以站端 epoch 为基准推算，秒针平滑；无站端时间时回退浏览器钟
+  html += "function clockTick(){if(clockEp>0){const st=clockEp+(Date.now()-clockRecv)/1000;const d=new Date(st*1000);const p=function(x){return String(x).padStart(2,'0');};S('cTime',p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds()));}else{clockNow();}}";
+  html += "function fresh(){return (Date.now()-lastMsg)<9000;}";
+  html += "function render(){";
+  html += " S('sM',brokerOn?'已连接':'未连接');C('dM',brokerOn?'dot d-on':'dot d-off');";
+  html += " const f=fresh();S('sW',lastMsg>0?(f?'实时':'延迟'):'等待');C('dW',(lastMsg>0&&f)?'dot d-on':'dot d-off');";
+  html += " const cs=Math.floor((Date.now()-pageStart)/1000);S('fUp',Math.floor(cs/60)+'分'+String(cs%60).padStart(2,'0')+'秒');";
+  html += " if(lastMsg===0){S('aEm','📡');S('aTx','已连接消息总线，等待检测端上报数据…');C('advBar','adv adv-g');S('aSeg','--');}";
+  html += " else{const a=advice(D);S('aEm',a[0]);S('aTx',a[1]);C('advBar','adv '+a[2]);const ts=D.sen.dht?('温度'+segTemp(D.temp)):'温度未知';S('aSeg',ts+' · '+segAir(D.air)+' · '+segRain(D.rain));}";
+  html += " if(D.sen.dht){if(P.temp!==undefined&&P.temp!==D.temp)pulse('cTemp');S('vTemp',D.temp);S('eTemp',icTemp(D.temp));C('cTemp','big '+(D.temp<18?'bg-blue':(D.temp>26?'bg-orange':'bg-green')));S('tTemp',D.temp<18?'偏低':(D.temp>26?'偏高':'适宜'));}";
+  html += " else{S('vTemp','--');C('cTemp','big bg-gray');S('tTemp','无数据');}";
+  html += " if(D.sen.dht){if(P.hum!==undefined&&P.hum!==D.hum)pulse('cHum');S('vHum',D.hum);S('eHum',icHum(D.hum));C('cHum','big '+(D.hum<40?'bg-orange':(D.hum>65?'bg-blue':'bg-green')));S('tHum',D.hum<40?'干燥':(D.hum>65?'潮湿':'适宜'));}";
+  html += " else{S('vHum','--');C('cHum','big bg-gray');S('tHum','无数据');}";
+  html += " if(D.sen.sgp){if(P.co2!==undefined&&P.co2!==D.co2)pulse('cCO2');S('vCO2',D.co2);S('eCO2',icCO2(D.co2));C('cCO2','big '+(D.co2<=600?'bg-green':(D.co2<=1000?'bg-blue':(D.co2<=1500?'bg-orange':'bg-red'))));S('tCO2',D.co2<=600?'优':(D.co2<=1000?'良':(D.co2<=1500?'偏高':'过高')));}";
+  html += " else{S('vCO2','--');C('cCO2','big bg-gray');S('tCO2','无数据');}";
+  html += " if(lastMsg>0){S('vRain',D.rain);S('eRain',icRain(D.rain));S('vRainAdc',D.rainAdc===undefined?'--':D.rainAdc);C('cRain','big '+(D.rain==='无雨'?'bg-green':(D.rain==='小雨'?'bg-blue':(D.rain==='中雨'?'bg-orange':'bg-red'))));}";
+  html += " else{S('vRain','--');S('vRainAdc','--');C('cRain','big bg-gray');}";
+  html += " if(D.sen.sgp){S('vTVOC',D.tvoc);smSt('cTVOC','tTVOC',true,(D.tvoc<=50?'sl-green':(D.tvoc<=100?'sl-blue':(D.tvoc<=200?'sl-orange':'sl-red'))),(D.tvoc<=50?'清新':(D.tvoc<=100?'正常':(D.tvoc<=200?'偏高':'过高'))));}";
+  html += " else{S('vTVOC','--');smSt('cTVOC','tTVOC',false,'sl-gray','');}";
+  html += " if(D.sen.bme){S('vPress',D.press);smSt('cPress','tPress',true,(D.press<" + String(pressLo, 0) + "?'sl-orange':(D.press>" + String(pressHi, 0) + "?'sl-orange':'sl-green')),(D.press<" + String(pressLo, 0) + "?'偏低':(D.press>" + String(pressHi, 0) + "?'偏高':'正常')));}";
+  html += " else{S('vPress','--');smSt('cPress','tPress',false,'sl-gray','');}";
+  html += " if(D.sen.bme){S('vAlt',D.alt);smSt('cAlt','tAlt',true,'sl-blue','换算值');S('rAlt','由本站气压 '+D.press+' hPa 换算（基准 " + String(REF_SEA_PRESSURE, 0) + " hPa）');}";
+  html += " else{S('vAlt','--');smSt('cAlt','tAlt',false,'sl-gray','');S('rAlt','由本站气压按标准大气换算，会随天气波动');}";
+  html += " P=Object.assign({},D);}";
 
   // 分段评价
   html += "function segTemp(v){return v<10?'寒冷':(v<18?'偏凉':(v<=26?'适宜':(v<=32?'偏热':'炎热')));}";
@@ -527,6 +708,8 @@ void handleRoot()
   html += "function icHum(v){return v<40?'🏜️':(v>65?'🌊':'💧');}";
   html += "function icCO2(v){return v<=1000?'💨':'🌫️';}";
   html += "function icRain(s){return s==='无雨'?'☀️':(s==='小雨'?'🌦️':(s==='中雨'?'🌧️':'⛈️'));}";
+
+  // 天气文字 → emoji（网页端中文无压力）
 
   // 顶部主句：取最严重的一项
   html += "function advice(d){";
@@ -544,332 +727,58 @@ void handleRoot()
   html += " S(tid,ok?txt:'无数据');";
   html += " C(tid,'tg '+(ok?(cls==='sl-green'?'tg-g':(cls==='sl-blue'?'tg-b':(cls==='sl-orange'?'tg-o':'tg-r'))):'tg-n'));}";
 
-  html += "async function update(){";
-  html += " let d;";
-  html += " try{const r=await fetch('/json');d=await r.json();}catch(e){return;}";
-  // 顶栏日期 / 时间 / 星期（由 ESP32 的 NTP 授时提供，精确到秒）
-  html += " S('cDate',d.date);S('cTime',d.time);S('cWeek',d.week);";
-  html += " S('fUp',Math.floor(d.uptime/60)+'分'+String(d.uptime%60).padStart(2,'0')+'秒');";
-  html += " S('nUp',d.up);";
+  // 断网/检测端离线共用画面：数值与状态胶囊全部清空为 --（页面保持彩色，不做灰化，观感更安静）
+  // 注意：不碰 HIST / chartData —— 弹窗里的历史曲线原样保留，重连后实时点继续追加
+  html += "function lostUI(){";
+  html += " ['vTemp','vHum','vCO2','vRain','vRainAdc','vTVOC','vPress','vAlt'].forEach(function(i){S(i,'--');});";
+  html += " ['tTemp','tHum','tCO2','tRain','tTVOC','tPress','tAlt'].forEach(function(i){S(i,'--');});";
+  html += " S('sM',brokerOn?'已连接':'未连接');C('dM',brokerOn?'dot d-on':'dot d-off');";
+  html += " S('sW',brokerOn?'无数据':'未连接');C('dW','dot d-off');}";
 
-  // 连接状态：真实取自 ESP32 上报的 wifi / mqtt 字段
-  html += " const w=d.wifi===1,m=d.mqtt===1;";
-  html += " S('sW',w?'已连接':'未连接');C('dW',w?'dot d-on':'dot d-off');";
-  html += " S('sM',m?'已连接':'未连接');C('dM',m?'dot d-on':'dot d-off');";
-  
-  // 若断网实验中，网页与显示端表现一致不实时传输数据（一关流量，MQTT断，数据传输不出去），
-  html += " if(!m){";
-  html += "  ['vTemp','vHum','vCO2','vRain','vTVOC','vPress','vAlt'].forEach(function(i){S(i,'--');});";
-  html += "  ['tTemp','tHum','tCO2','tRain','tTVOC','tPress','tAlt'].forEach(function(i){S(i,'传输中断');});";
-  html += "  ['cTemp','cHum','cCO2','cRain'].forEach(function(i){C(i,'big bg-gray');});";
-  html += "  ['cTVOC','cPress','cAlt'].forEach(function(i){C(i,'sm sl-gray');});";
-  html += "  S('aEm','⚠️');S('aTx','网络中断，数据无法传输出去');C('advBar','adv adv-r');";
-  html += "  S('aSeg','采集仍在继续，但传不出去');";
-  html += "  P=d;return;}";
+  // ===== MQTT 连接（替代原 /json 轮询）：浏览器经 WebSocket 连公网 Broker，与显示端共用同一总线 =====
+  html += "function connectMQTT(){";
+  html += " try{cli=mqtt.connect(BROKER,{clientId:'wx_'+Math.random().toString(16).slice(2),clean:true,connectTimeout:8000,reconnectPeriod:3000});}catch(e){lostUI();S('aEm','📡');S('aTx','无法连接消息服务器，正在重试…');C('advBar','adv adv-r');return;}";
+  html += " cli.on('connect',function(){brokerOn=true;cli.subscribe('weather/#',function(err){if(!err){clockNow();render();}});S('aEm','😊');S('aTx','已连接气象消息总线，数据实时更新');C('advBar','adv adv-g');});";
+  html += " cli.on('message',function(t,p){onMsg(t,p);});";
+  html += " cli.on('close',function(){brokerOn=false;lostUI();S('aEm','📡');S('aTx','与气象消息总线失去连接，正在重连…');C('advBar','adv adv-r');S('aSeg','页面会自动重试，恢复后数据继续更新');});";
+  html += " cli.on('error',function(){brokerOn=false;lostUI();});";
+  html += " }";
+  // 看门狗：每 4 秒检查一次。只要"没连上"或"连上但超 9 秒没数据"，数值就全部清成 --
+  html += "function watchDog(){if(!brokerOn){lostUI();S('aEm','📡');S('aTx','与气象消息总线失去连接，正在重连…');C('advBar','adv adv-r');S('aSeg','页面会自动重试，恢复后数据继续更新');return;}";
+  html += " if(!fresh()){lostUI();S('sW','延迟');C('dW','dot d-off');S('aEm','⏳');S('aTx','已连接但暂无数据，检测端可能离线');C('advBar','adv adv-o');}}";
 
-  // 顶部建议条
-  html += " const a=advice(d);S('aEm',a[0]);S('aTx',a[1]);C('advBar','adv '+a[2]);";
-  html += " const ts=d.sen.dht?('温度'+segTemp(d.temp)):'温度未知';";
-  html += " S('aSeg',ts+' · '+segAir(d.air)+' · '+segRain(d.rain));";
-
-  // 温度
-  html += " if(d.sen.dht){";
-  html += "  if(P.temp!==undefined&&P.temp!==d.temp)pulse('cTemp');";
-  html += "  S('vTemp',d.temp);S('eTemp',icTemp(d.temp));";
-  html += "  C('cTemp','big '+(d.temp<18?'bg-blue':(d.temp>26?'bg-orange':'bg-green')));";
-  html += "  S('tTemp',d.temp<18?'偏低':(d.temp>26?'偏高':'适宜'));}";
-  html += " else{S('vTemp','--');C('cTemp','big bg-gray');S('tTemp','无数据');}";
-
-  // 湿度
-  html += " if(d.sen.dht){";
-  html += "  if(P.hum!==undefined&&P.hum!==d.hum)pulse('cHum');";
-  html += "  S('vHum',d.hum);S('eHum',icHum(d.hum));";
-  html += "  C('cHum','big '+(d.hum<40?'bg-orange':(d.hum>65?'bg-blue':'bg-green')));";
-  html += "  S('tHum',d.hum<40?'干燥':(d.hum>65?'潮湿':'适宜'));}";
-  html += " else{S('vHum','--');C('cHum','big bg-gray');S('tHum','无数据');}";
-
-  // CO₂
-  html += " if(d.sen.sgp){";
-  html += "  if(P.co2!==undefined&&P.co2!==d.co2)pulse('cCO2');";
-  html += "  S('vCO2',d.co2);S('eCO2',icCO2(d.co2));";
-  html += "  C('cCO2','big '+(d.co2<=600?'bg-green':(d.co2<=1000?'bg-blue':(d.co2<=1500?'bg-orange':'bg-red'))));";
-  html += "  S('tCO2',d.co2<=600?'优':(d.co2<=1000?'良':(d.co2<=1500?'偏高':'过高')));}";
-  html += " else{S('vCO2','--');C('cCO2','big bg-gray');S('tCO2','无数据');}";
-
-  // 雨量
-  html += " S('vRain',d.rain);S('eRain',icRain(d.rain));S('rRain','AO 读数 '+d.rainAdc+'（越小雨越大）');";
-  html += " C('cRain','big '+(d.rain==='无雨'?'bg-green':(d.rain==='小雨'?'bg-blue':(d.rain==='中雨'?'bg-orange':'bg-red'))));";
-  html += " S('tRain',d.rain==='无雨'?'放心出门':(d.rain==='小雨'?'留意天气':(d.rain==='中雨'?'记得带伞':'雨很大')));";
-
-  // TVOC
-  html += " if(d.sen.sgp){S('vTVOC',d.tvoc);";
-  html += "  smSt('cTVOC','tTVOC',true,(d.tvoc<=50?'sl-green':(d.tvoc<=100?'sl-blue':(d.tvoc<=200?'sl-orange':'sl-red'))),";
-  html += "       (d.tvoc<=50?'清新':(d.tvoc<=100?'正常':(d.tvoc<=200?'偏高':'过高'))));}";
-  html += " else{S('vTVOC','--');smSt('cTVOC','tTVOC',false,'sl-gray','');}";
-
-  // 气压
-  html += " if(d.sen.bme){S('vPress',d.press);";
-  html += "  smSt('cPress','tPress',true,(d.press<" + String(pressLo, 0)
-       + "?'sl-orange':(d.press>" + String(pressHi, 0) + "?'sl-orange':'sl-green')),";
-  html += "       (d.press<" + String(pressLo, 0) + "?'偏低':(d.press>"
-       + String(pressHi, 0) + "?'偏高':'正常')));}";
-  html += " else{S('vPress','--');smSt('cPress','tPress',false,'sl-gray','');}";
-
-  // 海拔
-  // 注意：拼接顺序是 "JS字符串片段" + C++变量 + "JS字符串片段"，
-  //       C++ 变量两侧必须各有一个 JS 引号，否则拼出来是 '+1013 hPa）' 这种非法 JS
-  html += " if(d.sen.bme){S('vAlt',d.alt);smSt('cAlt','tAlt',true,'sl-blue','换算值');";
-  html += "  S('rAlt','由本站气压 '+d.press+' hPa 换算（基准 "
-       + String(REF_SEA_PRESSURE, 0) + " hPa）');}";
-  html += " else{S('vAlt','--');smSt('cAlt','tAlt',false,'sl-gray','');S('rAlt','由本站气压按标准大气换算，会随天气波动');}";
-
-  html += " P=d;}";
-  html += "function go(t){location='/chart?type='+t;}";
-  // 页面已经默认按投影大字排版，不再需要点击切换；为避免闪烁，刷新周期 1 秒
-  html += "update();setInterval(update,1000);";
-  html += "</script></body></html>";
-
-  server.send(200, "text/html", html);
-}
-
-// ===================== 十、数据接口 =====================
-void handleJson()
-{
-  // 取系统本地时间（NTP 已对准东八区）
-  struct tm ti;
-  bool tok = getLocalTime(&ti, 0);
-  char dateBuf[16] = "----------";
-  char timeBuf[12] = "--:--:--";
-  const char *weekBuf = "---";
-  static const char *WK[7] = {"星期日","星期一","星期二","星期三","星期四","星期五","星期六"};
-  if (tok)
-  {
-    snprintf(dateBuf, sizeof(dateBuf), "%04d-%02d-%02d",
-             ti.tm_year + 1900, ti.tm_mon + 1, ti.tm_mday);
-    snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d:%02d",
-             ti.tm_hour, ti.tm_min, ti.tm_sec);
-    if (ti.tm_wday >= 0 && ti.tm_wday < 7) weekBuf = WK[ti.tm_wday];
-  }
-
-  String j = "{";
-  j += "\"date\":\""  + String(dateBuf) + "\"";
-  j += ",\"time\":\""  + String(timeBuf) + "\"";
-  j += ",\"week\":\""  + String(weekBuf) + "\"";
-  j += ",\"temp\":"    + String(temperature, 1);
-  j += ",\"hum\":"     + String(humidity, 1);
-  j += ",\"co2\":"     + String(co2);
-  j += ",\"tvoc\":"    + String(tvoc);
-  j += ",\"press\":"   + String(pressure, 1);
-  j += ",\"alt\":"     + String(altitude, 1);
-  j += ",\"rainAdc\":" + String(rainAdc);
-  j += ",\"rainDo\":"  + String(rainDo);
-  j += ",\"rain\":\""  + rainLevel + "\"";
-  j += ",\"air\":\""   + airQualityLevel + "\"";
-  j += ",\"sen\":{\"dht\":" + String(dht_ok ? 1 : 0);
-  j += ",\"bme\":"          + String(bme_ok ? 1 : 0);
-  j += ",\"sgp\":"          + String(sgp_ok ? 1 : 0) + "}";
-  j += ",\"wifi\":"   + String(wifi_connected ? 1 : 0);
-  j += ",\"mqtt\":"   + String(mqtt.connected() ? 1 : 0);
-  j += ",\"up\":"     + String(upCount);
-  j += ",\"uptime\":" + String(millis() / 1000);
-  j += "}";
-  server.send(200, "application/json", j);
-}
-
-// ===================== 十一、单变量曲线页 =====================
-// 一次只呈现一个变量，便于集中观察趋势。
-// 使用内置 canvas 绘图，不依赖外部 CDN，教室断网也能正常显示。
-// ==============================================================
-void handleChart()
-{
-  String t = server.hasArg("type") ? server.arg("type") : String("temp");
-
-  String name, unit, color, rgb;
-  float ymin = 0, ymax = 100;
-  if      (t == "temp")  { name = "温度";        unit = "℃";   color = "#ff4444"; rgb = "255,68,68";  ymin = 0;   ymax = 50;   }
-  else if (t == "hum")   { name = "湿度";        unit = "%";    color = "#2196F3"; rgb = "33,150,243"; ymin = 0;   ymax = 100;  }
-  else if (t == "co2")   { name = "CO₂ 浓度";    unit = "ppm";  color = "#00C853"; rgb = "0,200,83";   ymin = 400; ymax = 1200; }
-  else if (t == "tvoc")  { name = "TVOC 浓度";   unit = "ppb";  color = "#FF9800"; rgb = "255,152,0";  ymin = 0;   ymax = 300;  }
-  else if (t == "press") { name = "气压";        unit = "hPa";  color = "#9C27B0"; rgb = "156,39,176";
-                          ymin = REF_SEA_PRESSURE - LOCAL_ALTITUDE / 8.3 - 30;
-                          ymax = REF_SEA_PRESSURE - LOCAL_ALTITUDE / 8.3 + 30; }
-  else if (t == "alt")   { name = "海拔";        unit = "m";    color = "#795548"; rgb = "121,85,72";
-                          ymin = LOCAL_ALTITUDE - 120; ymax = LOCAL_ALTITUDE + 120; }
-  else if (t == "rain")  { name = "雨量 AO 读数"; unit = "";    color = "#0091EA"; rgb = "0,145,234";  ymin = 0;   ymax = 4095; }
-  else { t = "temp"; name = "温度"; unit = "℃"; color = "#ff4444"; rgb = "255,68,68"; ymin = 0; ymax = 50; }
-
-  String html = "";
-  html.reserve(5200);
-  html += "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'>";
-  html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
-  html += "<title>" + name + " 实时曲线</title>";
-  html += "<style>";
-  html += "*{margin:0;padding:0;box-sizing:border-box;font-family:'Microsoft YaHei',sans-serif;}";
-  html += "body{background:#eef4fb;color:#2c3440;padding:16px;}";
-  html += ".wrap{max-width:1000px;margin:0 auto;}";
-  html += ".top{display:flex;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;}";
-  html += ".back{padding:9px 18px;border-radius:12px;background:#2d8aff;color:#fff;text-decoration:none;font-size:15px;font-weight:bold;}";
-  html += ".tt{font-size:23px;font-weight:bold;color:#2d8aff;}";
-  html += ".box{background:#fff;border-radius:20px;padding:14px;box-shadow:0 4px 18px rgba(45,138,255,.08);height:66vh;min-height:300px;}";
-  html += ".cwrap{position:relative;width:100%;height:100%;}";
-  html += "canvas{width:100%;height:100%;display:block;cursor:crosshair;}";
-  html += ".cur{margin-top:14px;text-align:center;font-size:17px;color:#555;}";
-  html += ".cur b{font-size:32px;vertical-align:middle;margin:0 6px;color:" + color + ";}";
-  html += ".stat{margin-top:8px;text-align:center;font-size:15px;color:#6b7688;}";
-  html += ".stat b{color:#2c3440;font-size:19px;margin:0 3px;}";
-  html += ".tip{margin-top:10px;text-align:center;font-size:12.5px;color:#8a94a6;}";
-  html += "</style></head><body><div class='wrap'>";
-  html += "<div class='top'><a class='back' href='/'>返回看板</a>";
-  // 小数位数：连续量保留 1 位，计数类取整
-  int dec = 1;
-  if (t == "co2" || t == "tvoc" || t == "rain") dec = 0;
-
-  html += "<div class='tt'>" + name + " 实时曲线</div>";
-  html += "<a class='back' style='background:#00C853' href='/csv'>导出 CSV</a></div>";
-  html += "<div class='box'><div class='cwrap'><canvas id='cv'></canvas></div></div>";
-  html += "<div class='cur'>当前 " + name + "：<b id='curVal'>--</b>" + unit + "</div>";
-  // 注意：字符串拼接必须有一个 String 宿主（String 变量、String(...) 或 html 本身）。
-  // 两个裸字符串字面量无法直接相加，若续行写成 加号后紧跟字面量，
-  // 会报 invalid operands of types 'const char [n]' and 'const char [m]'。
-  // 因此这里把统计行拆成独立的 += 语句，最稳妥。
-  html += "<div class='stat'>最近 <b id='stN'>0</b> 个采样点　";
-  html += "最低 <b id='stMin'>--</b>" + unit + "　";
-  html += "最高 <b id='stMax'>--</b>" + unit + "　";
-  html += "平均 <b id='stAvg'>--</b>" + unit + "</div>";
-  html += "<div class='tip'>曲线上的数字即为该时刻的实测值；把鼠标移到曲线上（手机可直接触摸）可查看任意一点的数值与时间；采样周期 5 秒，保留最近 10 分钟</div>";
-  html += "</div>";
-
-  html += "<script>";
-  html += "function S(id,v){const e=document.getElementById(id);if(e)e.innerText=v;}";
-  html += "const TYPE='" + t + "';";
-  html += "const KM={temp:'temp',hum:'hum',co2:'co2',tvoc:'tvoc',press:'press',alt:'alt',rain:'rainAdc'};";
-  html += "const UNIT='" + unit + "';";
-  html += "const cv=document.getElementById('cv'),ctx=cv.getContext('2d');";
-  html += "let lbl=[],dat=[];const MAXN=200;";
-  // 悬停/触摸用的全局量：hov=当前高亮下标，GX/GY/GT/GB=上一帧的坐标换算与边距
-  html += "let hov=-1,GX=null,GY=null,GT=52,GB=34;";
-  html += "const YMIN=" + String(ymin, 0) + ",YMAX=" + String(ymax, 0)
-       + ",CLR='" + color + "',RGB='" + rgb + "',DEC=" + String(dec) + ";";
-  html += "function fmt(ms){const d=new Date(ms);const p=function(n){return String(n).padStart(2,'0');};";
-  html += "return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}";
-  html += "function draw(){";
-  html += " const r=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;";
-  html += " cv.width=w*r;cv.height=h*r;ctx.setTransform(r,0,0,r,0,0);ctx.clearRect(0,0,w,h);";
-  html += " if(!dat.length)return;";
-  // Y 轴范围：以数据实际范围为准，上下各留 12% 余量，让曲线铺满画面、点与点拉开。
-  // YMIN/YMAX 只在数据异常（全相等/无数据）时兜底。
-  html += " let lo=Math.min.apply(null,dat),hi=Math.max.apply(null,dat);";
-  html += " lo=Number(lo);hi=Number(hi);";
-  html += " if(!isFinite(lo)||!isFinite(hi)){lo=YMIN;hi=YMAX;}";
-  html += " let span=hi-lo;";
-  html += " if(span<1e-6){span=Math.max(Math.abs(hi)*0.1,1);lo-=span/2;hi+=span/2;}";
-  html += " const pad=Math.max(span*0.12,span<1?0.5:0.1);";
-  html += " let mn=lo-pad,mx=hi+pad;";
-  // 整数量的刻度对齐到整数，读起来更顺
-  html += " if(DEC===0){mn=Math.floor(mn);mx=Math.ceil(mx);}";
-  // 上边距加大到 38，给数值标签留出空间；右边距 28 防止最右侧标签被裁
-  html += " const L=62,R=28,T=52,B=34;";
-  html += " GT=T;GB=B;";
-  html += " const X=function(i){return L+(w-L-R)*i/Math.max(1,dat.length-1);};";
-  html += " const Y=function(v){return T+(h-T-B)*(1-(v-mn)/(mx-mn||1));};";
-  html += " GX=X;GY=Y;";
-  // 网格与 Y 轴刻度：跨度大取整、跨度小多留一位小数
-  html += " ctx.font='13px sans-serif';ctx.textBaseline='middle';";
-  html += " const ydec=(DEC===0&&mx-mn>20)?0:(mx-mn>60?0:(mx-mn>6?1:2));";
-  html += " for(let i=0;i<=4;i++){const v=mn+(mx-mn)*i/4,y=Y(v);";
-  html += "  ctx.strokeStyle='#eef2f8';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(L,y);ctx.lineTo(w-R,y);ctx.stroke();";
-  html += "  ctx.fillStyle='#8a94a6';ctx.textAlign='right';ctx.fillText(v.toFixed(ydec),L-8,y);}";
-  // 面积填充
-  html += " ctx.beginPath();ctx.moveTo(X(0),Y(dat[0]));";
-  html += " for(let i=1;i<dat.length;i++)ctx.lineTo(X(i),Y(dat[i]));";
-  html += " ctx.lineTo(X(dat.length-1),h-B);ctx.lineTo(X(0),h-B);ctx.closePath();";
-  html += " ctx.fillStyle='rgba('+RGB+',0.16)';ctx.fill();";
-  // 曲线
-  html += " ctx.beginPath();ctx.moveTo(X(0),Y(dat[0]));";
-  html += " for(let i=1;i<dat.length;i++)ctx.lineTo(X(i),Y(dat[i]));";
-  html += " ctx.strokeStyle=CLR;ctx.lineWidth=2.4;ctx.stroke();";
-  // 数值标签：按画布宽度自动抽稀，保证标签不重叠
-  html += " const plotW=Math.max(60,w-L-R);";
-  html += " const maxLab=Math.max(2,Math.floor(plotW/56));";
-  html += " const lstep=Math.max(1,Math.ceil(dat.length/maxLab));";
-  html += " ctx.font='bold 13px sans-serif';ctx.textAlign='center';ctx.textBaseline='bottom';";
-  html += " for(let i=0;i<dat.length;i+=lstep){";
-  html += "  const x=X(i),y=Y(dat[i]),txt=Number(dat[i]).toFixed(DEC);";
-  html += "  let yy=(y-9<16)?(y+22):(y-9);";
-  html += "  if(yy<12)yy=12;if(yy>h-8)yy=h-8;";
-  html += "  ctx.lineWidth=3.5;ctx.strokeStyle='#ffffff';ctx.strokeText(txt,x,yy);";
-  html += "  ctx.fillStyle='#334155';ctx.fillText(txt,x,yy);}";
-  // 数据点
-  html += " ctx.fillStyle=CLR;";
-  html += " for(let i=0;i<dat.length;i+=lstep){ctx.beginPath();ctx.arc(X(i),Y(dat[i]),4,0,7);ctx.fill();}";
-  // 最新点：始终显示且高亮（白底描边 + 大字号数值）
-  html += " const li=dat.length-1,lx=X(li),ly=Y(dat[li]);";
-  html += " let ly2=(ly-14<16)?(ly+26):(ly-14);";
-  html += " if(ly2<14)ly2=14;if(ly2>h-8)ly2=h-8;";
-  html += " ctx.font='bold 16px sans-serif';ctx.textAlign='center';ctx.textBaseline='bottom';";
-  html += " const lt=Number(dat[li]).toFixed(DEC);";
-  html += " ctx.lineWidth=4.5;ctx.strokeStyle='#ffffff';ctx.strokeText(lt,lx,ly2);";
-  html += " ctx.fillStyle=CLR;ctx.fillText(lt,lx,ly2);";
-  html += " ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(lx,ly,7,0,7);ctx.fill();";
-  html += " ctx.fillStyle=CLR;ctx.beginPath();ctx.arc(lx,ly,5,0,7);ctx.fill();";
-  // X 轴时间标签：按画布宽度决定密度，避免小屏挤成一团
-  html += " ctx.font='12px sans-serif';ctx.fillStyle='#8a94a6';ctx.textAlign='center';ctx.textBaseline='middle';";
-  html += " const maxXT=Math.max(2,Math.floor((w-L-R)/76));";
-  html += " const step=Math.max(1,Math.ceil(dat.length/maxXT));";
-  html += " for(let i=0;i<dat.length;i+=step){ctx.fillText(lbl[i],X(i),h-B+16);}";
-  html += " if(hov>=0&&hov<dat.length){";
-  html += "  const hx=X(hov),hy=Y(dat[hov]);";
-  html += "  ctx.save();";
-  html += "  ctx.strokeStyle='rgba('+RGB+',0.6)';ctx.lineWidth=1.5;ctx.setLineDash([5,4]);";
-  html += "  ctx.beginPath();ctx.moveTo(hx,T);ctx.lineTo(hx,h-B);ctx.stroke();ctx.setLineDash([]);";
-  html += "  ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(hx,hy,8,0,7);ctx.fill();";
-  html += "  ctx.fillStyle=CLR;ctx.beginPath();ctx.arc(hx,hy,6,0,7);ctx.fill();";
-  html += "  const un=UNIT?(' '+UNIT):'';";
-  html += "  const t1=Number(dat[hov]).toFixed(DEC)+un,t2=lbl[hov]||'';";
-  html += "  ctx.font='bold 14px sans-serif';";
-  html += "  const bw=Math.max(ctx.measureText(t1).width,ctx.measureText(t2).width)+18,bh=44;";
-  html += "  let bx=hx+12;if(bx+bw>w-4)bx=hx-12-bw;if(bx<4)bx=4;";
-  // 气泡优先放曲线右上方，空间不够就换到左下，最后再兜底贴边
-  html += "  let by=hy-bh-14,dy=hy+14;";
-  html += "  if(by<4)by=dy;";
-  html += "  if(by+bh>h-B-2)by=hy-bh-14;";
-  html += "  if(by<4)by=4;if(by+bh>h-4)by=h-4-bh;";
-  html += "  rr(bx,by,bw,bh,8);ctx.fillStyle='rgba(255,255,255,0.97)';ctx.fill();";
-  html += "  ctx.strokeStyle=CLR;ctx.lineWidth=1.6;ctx.stroke();";
-  html += "  ctx.textAlign='left';ctx.textBaseline='middle';";
-  html += "  ctx.fillStyle=CLR;ctx.font='bold 14px sans-serif';ctx.fillText(t1,bx+9,by+15);";
-  html += "  ctx.fillStyle='#8a94a6';ctx.font='12px sans-serif';ctx.fillText(t2,bx+9,by+31);";
-  html += "  ctx.restore();}";
-  html += "}";
-  // 圆角矩形（不依赖新版 Canvas 的 roundRect，兼容老浏览器）
-  html += "function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.lineTo(x+w-r,y);";
-  html += " ctx.quadraticCurveTo(x+w,y,x+w,y+r);ctx.lineTo(x+w,y+h-r);";
-  html += " ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);ctx.lineTo(x+r,y+h);";
-  html += " ctx.quadraticCurveTo(x,y+h,x,y+h-r);ctx.lineTo(x,y+r);";
-  html += " ctx.quadraticCurveTo(x,y,x+r,y);ctx.closePath();}";
-  // 找到离指针最近的采样点并重绘
-  html += "function setHover(px){if(!dat.length||!GX)return;let b=-1,bd=1e9;";
-  html += " for(let i=0;i<dat.length;i++){const d=Math.abs(GX(i)-px);if(d<bd){bd=d;b=i;}}";
-  html += " if(b!==hov){hov=b;draw();}}";
-  html += "function atX(e){const r=cv.getBoundingClientRect();return e.clientX-r.left;}";
-  html += "cv.addEventListener('mousemove',function(e){setHover(atX(e));});";
-  html += "cv.addEventListener('mouseleave',function(){if(hov!==-1){hov=-1;draw();}});";
-  html += "cv.addEventListener('touchstart',function(e){setHover(e.touches[0].clientX-cv.getBoundingClientRect().left);},{passive:true});";
-  html += "cv.addEventListener('touchmove',function(e){setHover(e.touches[0].clientX-cv.getBoundingClientRect().left);},{passive:true});";
-  html += "async function loadHist(){const r=await fetch('/history?type='+TYPE);const h=await r.json();";
-  html += " const now=Date.now();for(let i=0;i<h.t.length;i++){lbl.push(fmt(now-(h.now-h.t[i])*1000));dat.push(h.v[i]);}draw();}";
-  html += "async function tick(){const r=await fetch('/json');const d=await r.json();";
-  html += " const v=d[KM[TYPE]];lbl.push(fmt(Date.now()));dat.push(v);";
-  html += " if(lbl.length>MAXN){lbl.shift();dat.shift();}";
-  html += " document.getElementById('curVal').innerText=(typeof v==='number')?v.toFixed(DEC):v;";
-  // 底部统计：采样点数 / 最低 / 最高 / 平均
-  html += " if(dat.length){let s=0,mi=dat[0],ma=dat[0];";
-  html += "  for(let i=0;i<dat.length;i++){s+=Number(dat[i]);if(Number(dat[i])<mi)mi=Number(dat[i]);if(Number(dat[i])>ma)ma=Number(dat[i]);}";
-  html += "  S('stN',dat.length);S('stMin',mi.toFixed(DEC));";
-  html += "  S('stMax',ma.toFixed(DEC));S('stAvg',(s/dat.length).toFixed(DEC));}";
-  html += " draw();}";
-  html += "loadHist();tick();setInterval(tick,2000);";
-  html += "window.addEventListener('resize',draw);";
+  // ===== 曲线弹窗（替代 /chart 跳转）：历史来自 weather/history，实时来自 MQTT 直播流 =====
+  html += "const CHMAP={temp:['温度','℃','#ff4444',0,50,1],hum:['湿度','%','#2196F3',0,100,1],co2:['CO₂ 浓度','ppm','#00C853',400,1200,0],tvoc:['TVOC 浓度','ppb','#FF9800',0,300,0],press:['气压','hPa','#9C27B0'," + String(pressLo, 0) + "-30," + String(pressHi, 0) + "+30,1],alt:['海拔','m','#795548',LOCAL_ALT-120,LOCAL_ALT+120,1],rain:['雨量 AO 读数','','#0091EA',0,4095,0]};";
+  html += "function go(t){openChart(t);}";
+  html += "function openChart(t){const m=CHMAP[t];if(!m)return;chartSel=t;chartDec=m[5];";
+  html += " S('mTitle',m[0]+' 实时曲线');S('mUnit',m[1]);document.documentElement.style.setProperty('--mc',m[2]);";
+  html += " chartData=[];chartSeed();document.getElementById('modal').classList.add('show');drawChart();}";
+  html += "function closeChart(){chartSel=null;document.getElementById('modal').classList.remove('show');}";
+  // 用 weather/history 的快照为当前变量铺底
+  html += "function chartSeed(){if(!HIST||!chartSel)return;const ep=HIST.ep,v=HIST[chartSel];if(!ep||!v)return;chartData=[];for(let i=0;i<ep.length;i++){if(v[i]===undefined||isNaN(v[i]))continue;chartData.push({ep:ep[i],v:v[i]});}updateChartStat();}";
+  // 实时点追加
+  html += "function chartPush(ep,v){if(!chartSel||v===undefined)return;if(ep<=0)ep=Math.floor(Date.now()/1000);chartData.push({ep:ep,v:v});if(chartData.length>300)chartData.shift();drawChart();updateChartStat();}";
+  html += "function parseHist(p){const lines=p.split('\\n');if(lines.length<2)return;const H={ep:[],temp:[],hum:[],co2:[],tvoc:[],press:[],alt:[],rain:[]};for(let i=1;i<lines.length;i++){const r=lines[i].trim();if(!r)continue;const f=r.split(',');if(f.length<8)continue;H.ep.push(+f[0]);H.temp.push(+f[1]);H.hum.push(+f[2]);H.co2.push(+f[3]);H.tvoc.push(+f[4]);H.press.push(+f[5]);H.alt.push(+f[6]);H.rain.push(+f[7]);}HIST=H;}";
+  html += "function ftime(ms){const d=new Date(ms);const p=function(x){return String(x).padStart(2,'0');};return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}";
+  html += "function h2r(hx,a){const nn=parseInt(hx.slice(1),16);return 'rgba('+((nn>>16)&255)+','+((nn>>8)&255)+','+(nn&255)+','+a+')';}";
+  html += "function updateChartStat(){const n=chartData.length;S('mN',n);if(!n){S('mCur','--');S('mMin','--');S('mMax','--');S('mAvg','--');return;}let s=0,mn=chartData[0].v,mx=chartData[0].v;for(let i=0;i<n;i++){const x=chartData[i].v;s+=x;if(x<mn)mn=x;if(x>mx)mx=x;}const last=chartData[n-1].v;S('mCur',last.toFixed(chartDec));S('mMin',mn.toFixed(chartDec));S('mMax',mx.toFixed(chartDec));S('mAvg',(s/n).toFixed(chartDec));}";
+  html += "function drawChart(){const cv=document.getElementById('mCv');if(!cv)return;const ctx=cv.getContext('2d');const m=CHMAP[chartSel];if(!m)return;const YMIN=m[3],YMAX=m[4],CLR=m[2];";
+  html += " const r=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;cv.width=w*r;cv.height=h*r;ctx.setTransform(r,0,0,r,0,0);ctx.clearRect(0,0,w,h);";
+  html += " const L=58,R=26,T=30,B=30;const X=function(i){return L+(w-L-R)*i/Math.max(1,chartData.length-1);};const Y=function(v){return T+(h-T-B)*(1-(v-YMIN)/(YMAX-YMIN||1));};";
+  html += " if(chartData.length){ctx.font='12px sans-serif';ctx.textBaseline='middle';ctx.textAlign='right';const yd=(YMAX-YMIN>60)?0:(YMAX-YMIN>6?1:2);for(let i=0;i<=4;i++){const v=YMIN+(YMAX-YMIN)*i/4,y=Y(v);ctx.strokeStyle='#eef2f8';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(L,y);ctx.lineTo(w-R,y);ctx.stroke();ctx.fillStyle='#8a94a6';ctx.fillText(v.toFixed(yd),L-8,y);}";
+  html += "  ctx.beginPath();ctx.moveTo(X(0),Y(chartData[0].v));for(let i=1;i<chartData.length;i++)ctx.lineTo(X(i),Y(chartData[i].v));ctx.lineTo(X(chartData.length-1),h-B);ctx.lineTo(X(0),h-B);ctx.closePath();ctx.fillStyle=h2r(CLR,.12);ctx.fill();";
+  html += "  ctx.beginPath();ctx.moveTo(X(0),Y(chartData[0].v));for(let i=1;i<chartData.length;i++)ctx.lineTo(X(i),Y(chartData[i].v));ctx.strokeStyle=CLR;ctx.lineWidth=2.4;ctx.stroke();";
+  html += "  const stp=Math.max(1,Math.ceil(chartData.length/8));for(let i=0;i<chartData.length;i+=stp){ctx.beginPath();ctx.arc(X(i),Y(chartData[i].v),3,0,7);ctx.fill();}";
+  html += "  const li=chartData.length-1;ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(X(li),Y(chartData[li].v),6,0,7);ctx.fill();ctx.fillStyle=CLR;ctx.beginPath();ctx.arc(X(li),Y(chartData[li].v),4,0,7);ctx.fill();";
+  html += "  ctx.fillStyle='#8a94a6';ctx.textAlign='center';ctx.textBaseline='bottom';const step=Math.max(1,Math.ceil(chartData.length/6));for(let i=0;i<chartData.length;i+=step)ctx.fillText(ftime(chartData[i].ep*1000),X(i),h-B+14);}";
+  html += " cv._chart={X:X,Y:Y,T:T,B:B,H:h};}";
+  html += "document.getElementById('mCv').addEventListener('mousemove',function(e){const cv=document.getElementById('mCv');const c=cv._chart;if(!c||!chartData.length)return;const rect=cv.getBoundingClientRect();const px=e.clientX-rect.left;let b=-1,bd=1e9;for(let i=0;i<chartData.length;i++){const d=Math.abs(c.X(i)-px);if(d<bd){bd=d;b=i;}}if(b<0)return;const x=c.X(b),y=c.Y(chartData[b].v),T=c.T,B=c.B,h=c.H,w=cv.clientWidth,CLR=CHMAP[chartSel][2];const ctx=cv.getContext('2d');drawChart();ctx.save();ctx.strokeStyle=h2r(CLR,.5);ctx.setLineDash([5,4]);ctx.beginPath();ctx.moveTo(x,T);ctx.lineTo(x,h-B);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(x,y,7,0,7);ctx.fill();ctx.fillStyle=CLR;ctx.beginPath();ctx.arc(x,y,5,0,7);ctx.fill();const un=CHMAP[chartSel][1]?(' '+CHMAP[chartSel][1]):'';const t1=chartData[b].v.toFixed(chartDec)+un,t2=ftime(chartData[b].ep*1000);ctx.font='bold 13px sans-serif';const bw=Math.max(ctx.measureText(t1).width,ctx.measureText(t2).width)+18,bh=40;let bx=x+12;if(bx+bw>w-4)bx=x-12-bw;if(bx<4)bx=4;let by=y-bh-14;if(by<4)by=4;if(by+bh>h-B-2)by=y+16;if(by+bh>h-2)by=h-bh-2;ctx.fillStyle='rgba(255,255,255,.97)';ctx.strokeStyle=CLR;ctx.lineWidth=1.4;ctx.beginPath();ctx.rect(bx,by,bw,bh);ctx.fill();ctx.stroke();ctx.textAlign='left';ctx.textBaseline='middle';ctx.fillStyle=CLR;ctx.font='bold 13px sans-serif';ctx.fillText(t1,bx+9,by+13);ctx.fillStyle='#8a94a6';ctx.font='12px sans-serif';ctx.fillText(t2,bx+9,by+28);ctx.restore();});";
+  html += "document.getElementById('mCv').addEventListener('mouseleave',function(){if(chartSel)drawChart();});";
+  // 纯前端 CSV 导出（不依赖 /csv 接口，避免需同网）
+  html += "function exportChartCSV(){if(!HIST||!chartSel)return;const ep=HIST.ep,v=HIST[chartSel];if(!ep||!v)return;let s='time,'+CHMAP[chartSel][0]+'\\n';for(let i=0;i<ep.length;i++){if(v[i]===undefined||isNaN(v[i]))continue;s+=ftime(ep[i]*1000)+','+v[i]+'\\n';}const blob=new Blob([s],{type:'text/csv'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=chartSel+'_history.csv';a.click();setTimeout(function(){URL.revokeObjectURL(url);},1000);}";
+  html += "window.addEventListener('resize',function(){if(chartSel)drawChart();});";
+  html += "setInterval(watchDog,4000);setInterval(clockTick,1000);";
+  html += "clockNow();connectMQTT();";
   html += "</script></body></html>";
 
   server.send(200, "text/html", html);
@@ -924,7 +833,7 @@ String airLevelFrom(uint16_t c, uint16_t tv)
 
 void handleCSV()
 {
-  server.sendHeader("Content-Disposition", "attachment; filename=weather_data.csv");
+  server.sendHeader("Content-Disposition", "attachment; filename=station_data.csv");
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/csv; charset=utf-8", "");
   server.sendContent("\xEF\xBB\xBF");   // UTF-8 BOM，避免 Excel 打开中文表头乱码
@@ -962,9 +871,9 @@ void WiFiEvent(WIFI_EVT_T event)
     Serial.println(WiFi.localIP());
     wifi_connected = true;
     MDNS.end();
-    if (MDNS.begin("esp32weather"))
+    if (MDNS.begin("esp32station"))
     {
-      Serial.println("mDNS 已启动：esp32weather.local");
+      Serial.println("mDNS 已启动：esp32station.local");
     }
     mqtt.disconnect();
     break;
