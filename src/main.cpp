@@ -1,25 +1,21 @@
-#include <Arduino.h>
+#include <Arduino.h>// Arduino 核心库：pinMode、Serial、delay 这些最基础的函数都在这
 #include <WiFi.h>
-#include <PubSubClient.h>
+#include <PubSubClient.h>  // MQTT 客户端库：把读数发到消息服务器上
 #include <DHT.h>
-#include <WebServer.h>
-#include <Wire.h>
+#include <WebServer.h> // 网页服务器库：让 ESP32 自己变成一个网站，浏览器输 IP 就能打开
+#include <Wire.h>  // I2C 通信库：两根线（SDA/SCL）可以同时挂好几个传感器
 #include <Adafruit_SGP30.h>
 #include <SparkFunBME280.h>
-#include <ESPmDNS.h>
-#include <time.h>       // NTP 网络对时（顶栏显示日期/时间/星期）
+#include <ESPmDNS.h>  // mDNS 库：让局域网里用 esp32station.local 访问，不用记 IP
+#include <time.h>  // NTP 网络对时（顶栏显示日期/时间/星期）
 
 // ===================== 一、配置区（可修改） =====================
 
-const char    *WIFI_SSID     = "iQOO";
-const char    *WIFI_PASSWORD = "llllffff";
-// ⚠️ 脱敏：上面 SSID/密码为真实凭据，论文中只能写"连接校园/现场 WiFi"，绝不可出现。
-const char    *MQTT_BROKER   = "broker.emqx.io";
-const uint16_t MQTT_PORT     = 1883;
-// ⚠️ 按传感器分主题发布（取代原先所有数据挤进 1 个主题）。主题刻意做得很短，方便课堂上学生快速订阅。
-//   MQTT_TOPIC_BASE 是统一前缀，默认 "weather/"（weather＝天气/气象，含义直观）。多班同用公共 broker 时可改成 "c1/""c2/" 等班级代号；
-//   想用裸主题（如直接 "temp_hum"）把下面改成 "" 即可。
-//   4 个子主题（全局 String 在 setup() 里拼好）：
+const char    *WIFI_SSID     = "iQOO";// WiFi 名称，后续可更换成自己要连接的 WiFi 名称
+const char    *WIFI_PASSWORD = "llllffff"; // WiFi 密码
+const char    *MQTT_BROKER   = "broker.emqx.io";// MQTT 服务器地址；这是公共测试服务器，谁都能连
+const uint16_t MQTT_PORT     = 1883;// MQTT 的默认明文端口就是 1883
+//   MQTT_TOPIC_BASE 是统一前缀，默认 "weather/"， 4 个子主题 
 //     temp_hum   → "温度,湿度"
 //     press_alt  → "气压,海拔"
 //     air        → "CO2,TVOC,空气质量"
@@ -27,36 +23,19 @@ const uint16_t MQTT_PORT     = 1883;
 const char    *MQTT_TOPIC_BASE = "weather/";
 
 // NTP 对时（顶栏日期时间用）。国内用阿里云的授时服务器，速度最快最稳。
-const char    *NTP_SERVER_1  = "ntp.aliyun.com";
-const char    *NTP_SERVER_2  = "cn.pool.ntp.org";
+const char    *NTP_SERVER_1  = "ntp.aliyun.com"; // 首选授时服务器（阿里云的，国内连得最快）
+const char    *NTP_SERVER_2  = "cn.pool.ntp.org";// 备用授时服务器，第一个连不上就试这个
 const long     NTP_GMT_SHIFT = 8 * 3600;   // 东八区 UTC+8
 const int      NTP_DST_SHIFT = 0;          // 中国不实行夏令时
-
 
 #define DHT_PIN     25    // DHT11 温湿度（单总线）
 #define RAIN_AO_PIN 34    // 雨滴传感器模拟量（ADC1_CH6，0~4095）
 #define RAIN_DO_PIN 13    // 雨滴传感器数字量
-#define DHT_TYPE    DHT11
+#define DHT_TYPE    DHT11 // 告诉库这是 DHT11 型号
 
-// ---- 当地地理参数（！！！换地方必须改，否则气压会被误判成'偏低'） ----
-// 原理：BME280 测到的是【本站气压】（你所在位置的实际大气压），
-//       海拔越高气压越低，近地面约每升高 8.3 米气压下降 1 hPa。
-//       气象台发布的海平面气压基准（约 1013 hPa）是【海平面气压】，两者不是一个东西。
-//       本站气压 ≈ 海平面气压 − 海拔 ÷ 8.3
-//
-// LOCAL_ALTITUDE   ：当地海拔（米）。查法：① 用手机指南针/海拔 App 直接读
-//                     ② 反推：海拔 ≈ (当地海平面气压 − 本站气压) × 8.3
-//                     ③ 搜"XX市 海拔"或问地理老师
-// REF_SEA_PRESSURE ：海平面气压基准（hPa）。此处按【国际标准大气 ISA】取
-//                     1013.25 hPa 固定值 —— 教学场景最通用、最好解释，
-//                     不随天气波动，任何一台设备读数一致，便于同学对照。
-//                     若想让海拔读数更贴近当天实况，可改为当天在天气 App
-//                     查到的真实海平面气压（通常 1000~1025 hPa）。
-//
-// 【本机设定地点】北京市 a 学校（论文化名，不暴露真实校名）· 海拔约 50 m
-//   地处平原，海拔约 45~55 m，取 50 m。
-//   标准大气下 50 m 对应本站气压 ≈ 1007 hPa。
-#define LOCAL_ALTITUDE     50.0     // 北京市 a 学校，海拔约 50 m（论文化名）
+// 原理：BME280 测到的是【本站气压】（你所在位置的实际大气压），不是【海平面气压】。 
+//本站气压 ≈ 海平面气压 − 海拔 ÷ 8.3
+#define LOCAL_ALTITUDE     50.0     // 北京市 a 学校，海拔约 50 m
 #define REF_SEA_PRESSURE 1013.25    // 国际标准大气压（ISA 海平面），教学通用基准
 
 #define READ_INTERVAL 5000   // 采样周期（毫秒）
@@ -653,12 +632,12 @@ void handleRoot()
   html += "let clockEp=0,clockRecv=0;";              // 站端 epoch 秒 + 本地收到时刻（用于平滑秒针）
   html += "let chartSel=null,chartData=[],chartDec=1;";  // 弹窗曲线状态
   html += "function num(x){const v=parseFloat(x);return isNaN(v)?undefined:v;}";
-  html += "function onMsg(topic,pl){const p=(pl&&pl.toString)?pl.toString():String(pl);const a=p.split(',');lastMsg=Date.now();msgCnt++;S('nUp',msgCnt);";
-  // 历史主题（retained）：解析后若弹窗开着则立即重绘
+  html += "function onMsg(topic,pl){const p=(pl&&pl.toString)?pl.toString():String(pl);const a=p.split(',');msgCnt++;S('nUp',msgCnt);";
   html += " if(topic.endsWith('/history')||topic==='weather/history'){parseHist(p);if(chartSel)chartSeed();return;}";
-  // 授时主题（retained）：站端 NTP 北京时间，覆盖浏览器本地钟
   html += " if(topic.endsWith('/clock')||topic==='weather/clock'){clockEp=+a[0]||0;clockRecv=Date.now();setClock(a[1],a[2],a[3]);return;}";
+  html += " lastMsg=Date.now();";
   html += " let lv=[];";
+
   html += " if(topic.endsWith('temp_hum')){D.temp=num(a[0]);D.hum=num(a[1]);D.sen.dht=(D.temp!==undefined&&D.hum!==undefined)?1:0;lv=[['temp',D.temp],['hum',D.hum]];}";
   html += " else if(topic.endsWith('press_alt')){D.press=num(a[0]);D.alt=num(a[1]);D.sen.bme=(D.press!==undefined&&D.alt!==undefined)?1:0;lv=[['press',D.press],['alt',D.alt]];}";
   html += " else if(topic.endsWith('air')){D.co2=num(a[0]);D.tvoc=num(a[1]);D.air=a[2]||'优';D.sen.sgp=(D.co2!==undefined)?1:0;lv=[['co2',D.co2],['tvoc',D.tvoc]];}";
@@ -674,14 +653,14 @@ void handleRoot()
   html += " S('cTime',p(n.getHours())+':'+p(n.getMinutes())+':'+p(n.getSeconds()));";
   html += " S('cWeek','星期'+W[n.getDay()]);}";
   // 每秒走字：以站端 epoch 为基准推算，秒针平滑；无站端时间时回退浏览器钟
-  html += "function clockTick(){if(clockEp>0){const st=clockEp+(Date.now()-clockRecv)/1000;const d=new Date(st*1000);const p=function(x){return String(x).padStart(2,'0');};S('cTime',p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds()));}else{clockNow();}}";
+  html += "function clockTick(){if(clockEp>0&&(Date.now()-clockRecv)<30000){const st=clockEp+(Date.now()-clockRecv)/1000;const d=new Date(st*1000);const p=function(x){return String(x).padStart(2,'0');};S('cTime',p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds()));}else{clockNow();}}";
   html += "function fresh(){return (Date.now()-lastMsg)<9000;}";
   html += "function render(){";
   html += " S('sM',brokerOn?'已连接':'未连接');C('dM',brokerOn?'dot d-on':'dot d-off');";
   html += " const f=fresh();S('sW',lastMsg>0?(f?'实时':'延迟'):'等待');C('dW',(lastMsg>0&&f)?'dot d-on':'dot d-off');";
   html += " const cs=Math.floor((Date.now()-pageStart)/1000);S('fUp',Math.floor(cs/60)+'分'+String(cs%60).padStart(2,'0')+'秒');";
   html += " if(lastMsg===0){S('aEm','📡');S('aTx','已连接消息总线，等待检测端上报数据…');C('advBar','adv adv-g');S('aSeg','--');}";
-  html += " else{const a=advice(D);S('aEm',a[0]);S('aTx',a[1]);C('advBar','adv '+a[2]);const ts=D.sen.dht?('温度'+segTemp(D.temp)):'温度未知';S('aSeg',ts+' · '+segAir(D.air)+' · '+segRain(D.rain));}";
+  html += " else{if(!(D.sen.dht||D.sen.bme||D.sen.sgp)){S('aEm','⏳');S('aTx','已连接但暂无数据，检测端可能离线');C('advBar','adv adv-o');S('aSeg','--');}else{const a=advice(D);S('aEm',a[0]);S('aTx',a[1]);C('advBar','adv '+a[2]);const ts=D.sen.dht?('温度'+segTemp(D.temp)):'温度未知';S('aSeg',ts+' · '+segAir(D.air)+' · '+segRain(D.rain));}}";
   html += " if(D.sen.dht){if(P.temp!==undefined&&P.temp!==D.temp)pulse('cTemp');S('vTemp',D.temp);S('eTemp',icTemp(D.temp));C('cTemp','big '+(D.temp<18?'bg-blue':(D.temp>26?'bg-orange':'bg-green')));S('tTemp',D.temp<18?'偏低':(D.temp>26?'偏高':'适宜'));}";
   html += " else{S('vTemp','--');C('cTemp','big bg-gray');S('tTemp','无数据');}";
   html += " if(D.sen.dht){if(P.hum!==undefined&&P.hum!==D.hum)pulse('cHum');S('vHum',D.hum);S('eHum',icHum(D.hum));C('cHum','big '+(D.hum<40?'bg-orange':(D.hum>65?'bg-blue':'bg-green')));S('tHum',D.hum<40?'干燥':(D.hum>65?'潮湿':'适宜'));}";
@@ -730,6 +709,8 @@ void handleRoot()
   // 断网/检测端离线共用画面：数值与状态胶囊全部清空为 --（页面保持彩色，不做灰化，观感更安静）
   // 注意：不碰 HIST / chartData —— 弹窗里的历史曲线原样保留，重连后实时点继续追加
   html += "function lostUI(){";
+  html += " D.sen.dht=0;D.sen.bme=0;D.sen.sgp=0;D.temp=D.hum=D.co2=D.tvoc=D.press=D.alt=undefined;D.rainAdc=undefined;D.rain='--';D.air='--';";
+  html += " S('aEm','⏳');S('aTx','已连接但暂无数据，检测端可能离线');C('advBar','adv adv-o');S('aSeg','--');";
   html += " ['vTemp','vHum','vCO2','vRain','vRainAdc','vTVOC','vPress','vAlt'].forEach(function(i){S(i,'--');});";
   html += " ['tTemp','tHum','tCO2','tRain','tTVOC','tPress','tAlt'].forEach(function(i){S(i,'--');});";
   html += " S('sM',brokerOn?'已连接':'未连接');C('dM',brokerOn?'dot d-on':'dot d-off');";
@@ -738,7 +719,7 @@ void handleRoot()
   // ===== MQTT 连接（替代原 /json 轮询）：浏览器经 WebSocket 连公网 Broker，与显示端共用同一总线 =====
   html += "function connectMQTT(){";
   html += " try{cli=mqtt.connect(BROKER,{clientId:'wx_'+Math.random().toString(16).slice(2),clean:true,connectTimeout:8000,reconnectPeriod:3000});}catch(e){lostUI();S('aEm','📡');S('aTx','无法连接消息服务器，正在重试…');C('advBar','adv adv-r');return;}";
-  html += " cli.on('connect',function(){brokerOn=true;cli.subscribe('weather/#',function(err){if(!err){clockNow();render();}});S('aEm','😊');S('aTx','已连接气象消息总线，数据实时更新');C('advBar','adv adv-g');});";
+  html += " cli.on('connect',function(){brokerOn=true;cli.subscribe(['weather/temp_hum','weather/press_alt','weather/air','weather/rain','weather/history','weather/clock'],function(err){if(!err){clockNow();render();}});S('aEm','😊');S('aTx','已连接气象消息总线，数据实时更新');C('advBar','adv adv-g');});";
   html += " cli.on('message',function(t,p){onMsg(t,p);});";
   html += " cli.on('close',function(){brokerOn=false;lostUI();S('aEm','📡');S('aTx','与气象消息总线失去连接，正在重连…');C('advBar','adv adv-r');S('aSeg','页面会自动重试，恢复后数据继续更新');});";
   html += " cli.on('error',function(){brokerOn=false;lostUI();});";
